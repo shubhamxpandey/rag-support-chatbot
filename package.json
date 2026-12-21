@@ -1,0 +1,17 @@
+{
+  "name": "standalone-chatbot-product",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "install:backend": "node scripts/chatbot.cjs install",
+    "install:frontend": "npm --prefix frontend install",
+    "install:all": "npm run install:backend && npm run install:frontend",
+    "dev": "concurrently -k -n BACKEND,FRONTEND -c magenta,green \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "dev:backend": "node scripts/chatbot.cjs dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build": "npm --prefix frontend run build"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
