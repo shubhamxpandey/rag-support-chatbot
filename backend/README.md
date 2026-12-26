@@ -30,3 +30,29 @@ PostgreSQL stores accounts, password hashes, sessions, website ownership, and kn
 - `POST /sites/public/{key}/messages` saves the question and returns a cited reply or a fallback.
 
 Widget conversations use a visitor bearer token separately from dashboard authentication. MongoDB stores the transcript and reply state. Use a replica set so turn reservation and completion can update the transcript and conversation summary atomically. Gemini credentials stay on the backend.
+
+## Platform administration
+
+- `GET /admin/stats?days=30` returns platform totals and daily widget visitors in UTC.
+- `GET /admin/settings` returns generation model choices and provider configuration status.
+- `PUT /admin/settings` changes the primary and fallback answer model.
+
+These routes require an `admin` or `super_admin` role. Transcript access remains limited to website owners.
+
+- `GET /admin/accounts` lists account emails and roles for Super Admins.
+- `PATCH /admin/accounts/{account_id}/role` lets Super Admins assign `user` or `admin`. Existing Super Admin roles can be changed from a trusted terminal.
+
+Use `venv/bin/python -m scripts.set_account_role <account-email> super_admin` to grant Super Admin access. Use `--new-account-password-file <private-path>` to provision an account if one has not been created.
+
+
+## Protected configuration and visitor documents
+
+- `POST /account/otp/request` queues a one-time login code by SMTP for an existing account.
+- `POST /account/otp/verify` exchanges an unused valid code for the normal dashboard session.
+- `GET /admin/access` returns the signed-in administrator's effective permissions.
+- `GET/PUT /admin/permissions` lets a Super Admin view and update the Admin role's permissions.
+- `GET /admin/credentials` shows provider key status. Use `PUT/DELETE /admin/credentials/{provider}` to manage encrypted credentials.
+- `GET/POST /sites/public/{key}/documents` lists or indexes a visitor's PDFs. Uploads use multipart form data with the field `file`.
+- `DELETE /sites/public/{key}/documents/{document_id}` removes a visitor's indexed PDF passages.
+
+PDF retrieval uses pgvector cosine distance over passages with the active embedding profile. The query scopes private documents by website and visitor session before ranking. Existing website and FAQ embeddings are migrated from JSON to the pgvector type at startup.

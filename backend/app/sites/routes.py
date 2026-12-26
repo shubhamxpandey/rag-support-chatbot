@@ -2,11 +2,12 @@ import http.client
 import logging
 import os
 import secrets
+from pathlib import PurePath
 from time import time
 from typing import Annotated
 
 from fastapi import Path as ApiPath
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, StringConstraints, UUID4
 
@@ -14,6 +15,8 @@ from app.accounts.routes import Account
 from app.sites.answers import answer_question
 from app.sites.chat_store import ChatStore
 from app.sites.crawler import CrawlError, crawl_site, site_origin
+from app.sites.documents import MAX_FILE_BYTES, DocumentStore, InvalidPdf, extract_pdf
+from app.sites.embeddings import GEMINI_EMBEDDING_PROFILE, embedding_settings
 from app.sites.store import SiteStore
 from app.support.knowledge import article_chunks
 from app.support.routes import AI_ERRORS, Assist, ConversationID, Visitor, prevent_caching
@@ -59,6 +62,13 @@ def chat_store(request: Request):
 
 Chats = Annotated[ChatStore, Depends(chat_store)]
 Before = Annotated[int | None, Query(gt=0, le=2**63 - 1)]
+
+
+def document_store(request: Request):
+    return request.app.state.document_store
+
+
+Documents = Annotated[DocumentStore, Depends(document_store)]
 
 
 def site_store(request: Request):
@@ -145,7 +155,10 @@ async def save_faq(body: Faq, site, store, assist, faq_id=None):
         vector, = await assist.embed([f"{body.question}\n{body.answer}"], "RETRIEVAL_DOCUMENT")
     except AI_ERRORS:
         raise HTTPException(502, "Could not index this FAQ. Try again.") from None
-    status, faq = await run_in_threadpool(store.save_faq, site["id"], faq_id, body.question, body.answer, vector)
+    profile = getattr(assist, "embedding_profile", GEMINI_EMBEDDING_PROFILE)
+    status, faq = await run_in_threadpool(
+        store.save_faq, site["id"], faq_id, body.question, body.answer, vector, profile,
+    )
     if status == "limited":
         raise HTTPException(409, "This website supports up to 100 FAQs.")
     if status == "missing":
@@ -194,7 +207,8 @@ async def index_website(store, site, job_id, assist, script_url):
             batch = chunks[start:start + 20]
             vectors = await assist.embed([f"{page.title}\n{excerpt}" for page, excerpt in batch], "RETRIEVAL_DOCUMENT")
             indexed.extend((page, excerpt, vector) for (page, excerpt), vector in zip(batch, vectors, strict=True))
-        await run_in_threadpool(store.finish_crawl, site_id, job_id, pages, indexed)
+        profile = getattr(assist, "embedding_profile", GEMINI_EMBEDDING_PROFILE)
+        await run_in_threadpool(store.finish_crawl, site_id, job_id, pages, indexed, profile)
     except CrawlError as error:
         await run_in_threadpool(store.fail_crawl, site_id, job_id, str(error))
     except (OSError, http.client.HTTPException):
@@ -225,14 +239,16 @@ def installed_site(key: str, store: Store, parent_origin: Annotated[str, Header(
 Installed = Annotated[dict, Depends(installed_site)]
 
 
-def knowledge_ready(site):
-    return bool(site["page_count"] or site["has_faqs"])
-
-
 @router.get("/public/{key}")
-def widget_config(site: Installed):
+def widget_config(site: Installed, store: Store):
     settings = WidgetSettings.model_validate(site["settings"]) if site["settings"] else WidgetSettings()
-    return {"name": site["name"], "origin": site["origin"], "ready": knowledge_ready(site), "widget": settings}
+    ready = store.has_knowledge(site["id"], embedding_settings().profile)
+    return {"name": site["name"], "origin": site["origin"], "ready": ready, "widget": settings}
+
+
+@router.post("/public/{key}/visit", status_code=204)
+def widget_visit(site: Installed, visitor: Visitor, chats: Chats):
+    chats.record_visit(site["id"], visitor)
 
 
 @router.get("/public/{key}/conversation")
@@ -240,9 +256,58 @@ def visitor_conversation(site: Installed, visitor: Visitor, chats: Chats, before
     return chats.thread(site["id"], visitor_digest=visitor, before=before) or {"turns": [], "has_more": False}
 
 
+@router.get("/public/{key}/documents")
+def visitor_documents(site: Installed, visitor: Visitor, documents: Documents):
+    return {"documents": documents.list(site["id"], visitor, embedding_settings().profile)}
+
+
+@router.post("/public/{key}/documents", status_code=201)
+async def upload_document(file: UploadFile, site: Installed, visitor: Visitor,
+                          documents: Documents, chats: Chats, assist: Assist):
+    if file.size is not None and file.size > MAX_FILE_BYTES:
+        raise HTTPException(413, "Upload a PDF up to 8 MB.")
+    payload = await file.read(MAX_FILE_BYTES + 1)
+    if len(payload) > MAX_FILE_BYTES:
+        raise HTTPException(413, "Upload a PDF up to 8 MB.")
+    title = PurePath((file.filename or "Document.pdf").replace("\\", "/")).name[:160] or "Document.pdf"
+    profile = getattr(assist, "embedding_profile", GEMINI_EMBEDDING_PROFILE)
+    reservation, document_id = await run_in_threadpool(documents.reserve, site["id"], visitor, title, profile)
+    if reservation == "full":
+        raise HTTPException(409, "Remove a PDF before uploading another. This chat supports five PDFs.")
+    if reservation == "limited":
+        raise HTTPException(429, "This website has reached its hourly PDF upload limit.")
+    saved = None
+    try:
+        passages = await run_in_threadpool(extract_pdf, payload)
+        chunks = []
+        for start in range(0, len(passages), 20):
+            batch = passages[start:start + 20]
+            vectors = await assist.embed([excerpt for _, excerpt in batch], "RETRIEVAL_DOCUMENT")
+            chunks.extend((page, excerpt, vector) for (page, excerpt), vector in zip(batch, vectors, strict=True))
+        await run_in_threadpool(chats.protect_visitor_documents, site["id"], visitor)
+        saved = await run_in_threadpool(documents.finish, document_id, chunks)
+        if saved is None:
+            raise HTTPException(409, "The PDF upload expired. Try again.")
+        return {**saved, "ready": True}
+    except InvalidPdf as error:
+        raise HTTPException(422, str(error)) from None
+    except AI_ERRORS:
+        raise HTTPException(502, "Could not index this PDF. Check the embedding provider and try again.") from None
+    finally:
+        if saved is None:
+            await run_in_threadpool(documents.remove, site["id"], visitor, document_id)
+
+
+@router.delete("/public/{key}/documents/{document_id}", status_code=204)
+def remove_document(document_id: ConversationID, site: Installed, visitor: Visitor, documents: Documents):
+    if not documents.remove(site["id"], visitor, document_id):
+        raise HTTPException(404, "PDF not found.")
+
+
 @router.post("/public/{key}/messages")
 async def visitor_message(body: ChatMessage, site: Installed, visitor: Visitor, store: Store, chats: Chats, assist: Assist):
-    if not knowledge_ready(site):
+    profile = getattr(assist, "embedding_profile", GEMINI_EMBEDDING_PROFILE)
+    if not await run_in_threadpool(store.has_knowledge, site["id"], profile, visitor):
         raise HTTPException(409, "The website knowledge is still being set up.")
     status, payload = await run_in_threadpool(chats.start_turn, site["id"], visitor, str(body.client_id), body.message)
     if status == "complete":
@@ -259,10 +324,13 @@ async def visitor_message(body: ChatMessage, site: Installed, visitor: Visitor, 
         await run_in_threadpool(chats.fail_turn, turn_id, attempt)
         raise HTTPException(429, "This site has reached its hourly chat limit. Try again later.")
     try:
-        response = await answer_question(store, assist, site["id"], body.message, history)
+        response = await answer_question(store, assist, site["id"], body.message, history, visitor)
     except AI_ERRORS:
         await run_in_threadpool(chats.fail_turn, turn_id, attempt)
         raise HTTPException(502, "The chatbot is temporarily unavailable. Try again.") from None
+    model = getattr(assist, "last_model", None)
+    if model:
+        response["generation_model"] = model
     saved = await run_in_threadpool(chats.finish_turn, turn_id, attempt, response)
     if saved is None:
         raise HTTPException(409, "A newer attempt is processing this question.")
@@ -285,6 +353,7 @@ async def preview(body: Question, site: Owner, store: Store, assist: Assist):
 
 @router.post("/public/{key}/answer")
 async def answer(body: Question, site: Installed, store: Store, assist: Assist):
-    if not knowledge_ready(site):
+    profile = getattr(assist, "embedding_profile", GEMINI_EMBEDDING_PROFILE)
+    if not await run_in_threadpool(store.has_knowledge, site["id"], profile):
         raise HTTPException(409, "Website indexing is still pending.")
     return await single_answer(body, site["id"], store, assist)

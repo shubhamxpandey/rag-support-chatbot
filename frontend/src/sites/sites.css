@@ -359,3 +359,32 @@
 .site-website-list { width: min(100%, 640px); padding-block: 18px 32px; margin: auto; }
 .site-website-list .site-title p { margin-top: 4px; color: #555a73; overflow-wrap: anywhere; }
 .site-import-toggle { margin-top: 14px; }
+.site-dashboard a.site-dashboard-link { display: inline-block; text-align: center; text-decoration: none; }
+.site-auth-methods {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 16px;
+  border-radius: 12px;
+  background: #eef0fa;
+}
+.site-auth-methods button {
+  padding: 8px 9px;
+  border: 0;
+  border-radius: 9px;
+  color: #34315e;
+  background: transparent;
+  cursor: pointer;
+}
+.site-auth-methods button[aria-pressed="true"] { background: white; box-shadow: 0 2px 6px #23245813; font-weight: 650; }
+.site-chat-documents { padding: 5px 12px 8px; }
+.site-chat-documents small { display: block; margin-top: 4px; color: #475569; font-size: .73rem; }
+.site-chat-documents ul { list-style: none; padding: 0; margin: 7px 0 0; max-height: 80px; overflow: auto; }
+.site-chat-documents li { display: flex; align-items: center; justify-content: space-between; gap: 5px; font-size: .85rem; }
+.site-chat-documents li > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.site-chat-documents li button { background: white; border: 0; padding: 5px; color: #9d2636; cursor: pointer; }
+.site-pdf-upload { display: inline-flex; gap: 6px; align-items: center; position: relative; cursor: pointer; font-size: .8rem; }
+.site-pdf-upload:focus-within { outline: 2px solid #6656df; outline-offset: 3px; }
+.site-pdf-upload input { position: absolute; width: 100%; height: 100%; inset: 0; opacity: 0; cursor: inherit; }
+.site-pdf-busy { opacity: .55; cursor: default; }

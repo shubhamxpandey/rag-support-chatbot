@@ -53,7 +53,7 @@ export function ChatTranscript({ turns, greeting, children, active = true }) {
 
 export function ChatPanel({
   title, greeting, accentColor, suggestions = [], turns, draft, onDraft, onSend,
-  ready = true, working = false, active = true, error, onClose, onRetry, onOlder, headerButton,
+  ready = true, working = false, active = true, error, onClose, onRetry, onOlder, headerButton, attachments,
 }) {
   return (
     <div className="site-chat-panel" style={chatTheme(accentColor)}>
@@ -79,6 +79,7 @@ export function ChatPanel({
       {onRetry && !working && (
         <button type="button" className="site-chat-action site-chat-retry" onClick={onRetry}>Retry question</button>
       )}
+      {attachments}
       <form className="site-chat-composer" onSubmit={(event) => { event.preventDefault(); onSend(draft) }}>
         <textarea aria-label="Your question" placeholder="Ask about this website…" value={draft}
           rows={2} maxLength={1000} disabled={!ready || working} onChange={(event) => onDraft(event.target.value)}

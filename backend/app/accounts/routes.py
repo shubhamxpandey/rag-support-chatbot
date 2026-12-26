@@ -1,13 +1,17 @@
+import logging
 import os
+import smtplib
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, EmailStr, StringConstraints
 
+from app.accounts.otp import CODE_TTL_MINUTES, code_digest, new_code, otp_configured, send_login_code
 from app.accounts.store import SESSION_TTL_SECONDS, AccountStore
 from app.core.config import CORS_ORIGINS
 from app.support.routes import prevent_caching
 
+logger = logging.getLogger(__name__)
 COOKIE = "website_assistant_session"
 router = APIRouter(prefix="/account", tags=["accounts"], dependencies=[Depends(prevent_caching)])
 
@@ -15,6 +19,14 @@ router = APIRouter(prefix="/account", tags=["accounts"], dependencies=[Depends(p
 class Credentials(BaseModel):
     email: Annotated[EmailStr, StringConstraints(max_length=254)]
     password: Annotated[str, StringConstraints(min_length=12, max_length=128)]
+
+
+class OtpEmail(BaseModel):
+    email: Annotated[EmailStr, StringConstraints(max_length=254)]
+
+
+class OtpVerify(OtpEmail):
+    code: Annotated[str, StringConstraints(pattern=r"^[0-9]{6}$")]
 
 
 def account_store(request: Request):
@@ -70,6 +82,38 @@ def login(body: Credentials, request: Request, response: Response, store: Store)
     account = store.authenticate(body.email.casefold(), body.password)
     if not account:
         raise HTTPException(401, "Invalid email or password.")
+    return set_session(request, response, store, account)
+
+
+def deliver_code(store, account_id, email, code, digest):
+    try:
+        send_login_code(email, code)
+    except (OSError, smtplib.SMTPException, ValueError, KeyError) as error:
+        store.discard_login_code(account_id, digest)
+        logger.warning("SMTP could not deliver a login code (%s)", type(error).__name__)
+
+
+@router.post("/otp/request", status_code=202, dependencies=[Depends(limit_attempt)])
+def request_login_code(body: OtpEmail, tasks: BackgroundTasks, store: Store):
+    if not otp_configured():
+        raise HTTPException(503, "Email code sign-in is not configured. You can still use your password.")
+    email = body.email.casefold()
+    code = new_code()
+    digest = code_digest(email, code)
+    issued = store.issue_login_code(email, digest, CODE_TTL_MINUTES)
+    if issued:
+        tasks.add_task(deliver_code, store, issued["account_id"], email, code, digest)
+    return {"accepted": True}
+
+
+@router.post("/otp/verify", dependencies=[Depends(limit_attempt)])
+def verify_login_code(body: OtpVerify, request: Request, response: Response, store: Store):
+    if not otp_configured():
+        raise HTTPException(503, "Email code sign-in is not configured.")
+    email = body.email.casefold()
+    account = store.use_login_code(email, code_digest(email, body.code))
+    if not account:
+        raise HTTPException(401, "The code is invalid or expired.")
     return set_session(request, response, store, account)
 
 

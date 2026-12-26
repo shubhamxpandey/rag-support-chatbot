@@ -1,4 +1,5 @@
 import secrets
+from datetime import datetime, timedelta, timezone
 from time import time
 
 from pymongo import DESCENDING, ReturnDocument
@@ -16,6 +17,7 @@ class ChatStore:
         self.conversation_collection = database["conversations"]
         self.turn_collection = database["turns"]
         self.counters = database["counters"]
+        self.visits = database["widget_visits"]
 
     def initialize(self):
         self.conversation_collection.create_index([("site_id", 1), ("visitor_digest", 1)], unique=True)
@@ -23,6 +25,43 @@ class ChatStore:
         self.turn_collection.create_index([("conversation_id", 1), ("_id", -1)])
         self.conversation_collection.create_index([("site_id", 1), ("latest.id", -1)])
         self.conversation_collection.create_index([("site_id", 1), ("unanswered.id", -1)])
+        self.visits.create_index("day")
+
+    def record_visit(self, site_id, visitor_digest):
+        day = datetime.now(timezone.utc).date().isoformat()
+        visit_id = f"{day}:{site_id}:{visitor_digest}"
+        try:
+            self.visits.update_one({"_id": visit_id}, {"$setOnInsert": {"day": day}}, upsert=True)
+        except DuplicateKeyError:
+            # Two simultaneous opens can race on the same browser's first visit.
+            pass
+
+    def platform_stats(self, days):
+        today = datetime.now(timezone.utc).date()
+        start = today - timedelta(days=days - 1)
+        counts = {
+            row["_id"]: row["visitors"]
+            for row in self.visits.aggregate([
+                {"$match": {"day": {"$gte": start.isoformat(), "$lte": today.isoformat()}}},
+                {"$group": {"_id": "$day", "visitors": {"$sum": 1}}},
+            ])
+        }
+        daily = [
+            {"day": day, "visitors": counts.get(day, 0)}
+            for day in ((start + timedelta(days=offset)).isoformat() for offset in range(days))
+        ]
+        outcomes = {
+            row["_id"]: row["total"]
+            for row in self.turn_collection.aggregate([{"$group": {"_id": "$outcome", "total": {"$sum": 1}}}])
+        }
+        return {
+            "daily_visitors": daily,
+            "visitors_in_period": sum(row["visitors"] for row in daily),
+            "conversations": self.conversation_collection.count_documents({"latest.id": {"$exists": True}}),
+            "questions": sum(outcomes.values()),
+            "answered": outcomes.get("answered", 0),
+            "unanswered": outcomes.get("unanswered", 0),
+        }
 
     def _next_id(self, collection, session=None):
         return self.counters.find_one_and_update(
@@ -62,6 +101,11 @@ class ChatStore:
             return session.with_transaction(
                 callback, read_concern=ReadConcern("snapshot"), write_concern=WriteConcern("majority"),
             )
+
+    def protect_visitor_documents(self, site_id, visitor_digest):
+        self.conversation_collection.update_one(
+            {"_id": self._conversation_id(site_id, visitor_digest)}, {"$set": {"private_documents": True}},
+        )
 
     def start_turn(self, site_id, visitor_digest, client_id, question):
         conversation_id = self._conversation_id(site_id, visitor_digest)
@@ -148,7 +192,10 @@ class ChatStore:
 
     def thread(self, site_id, *, visitor_digest=None, conversation_id=None, before=None):
         selector = {"site_id": site_id}
-        selector.update({"_id": conversation_id} if conversation_id is not None else {"visitor_digest": visitor_digest})
+        if conversation_id is not None:
+            selector.update({"_id": conversation_id, "private_documents": {"$ne": True}})
+        else:
+            selector["visitor_digest"] = visitor_digest
         conversation = self.conversation_collection.find_one(selector, {"_id": 1})
         if not conversation:
             return None
@@ -164,7 +211,7 @@ class ChatStore:
     def conversations(self, site_id, unanswered, offset):
         field = "unanswered" if unanswered else "latest"
         rows = list(self.conversation_collection.find(
-            {"site_id": site_id, f"{field}.id": {"$exists": True}}, {field: 1},
+            {"site_id": site_id, "private_documents": {"$ne": True}, f"{field}.id": {"$exists": True}}, {field: 1},
         ).sort(f"{field}.id", DESCENDING).skip(offset).limit(21))
         return {
             "conversations": [

@@ -1,9 +1,9 @@
 import hashlib
+import json
 import secrets
 from time import time
 
 from psycopg.types.json import Jsonb
-
 
 class SiteStore:
     def __init__(self, database):
@@ -46,8 +46,7 @@ class SiteStore:
     def public_site(self, public_key):
         with self.database.connection() as connection:
             return connection.execute("""
-                SELECT s.id, s.name, s.origin, s.page_count, w.settings,
-                       EXISTS (SELECT 1 FROM site_faqs WHERE site_id = s.id) AS has_faqs
+                SELECT s.id, s.name, s.origin, w.settings
                 FROM indexed_sites s LEFT JOIN site_widget_settings w ON w.site_id = s.id
                 WHERE s.public_key = %s
             """, (public_key,)).fetchone()
@@ -72,7 +71,7 @@ class SiteStore:
                 SELECT id, question, answer FROM site_faqs WHERE site_id = %s ORDER BY id DESC
             """, (site_id,))]
 
-    def save_faq(self, site_id, faq_id, question, answer, embedding):
+    def save_faq(self, site_id, faq_id, question, answer, embedding, profile):
         with self.database.connection() as connection:
             connection.execute("SELECT id FROM indexed_sites WHERE id = %s FOR UPDATE", (site_id,))
             if faq_id is None:
@@ -80,14 +79,14 @@ class SiteStore:
                 if count.fetchone()["total"] >= 100:
                     return "limited", None
                 row = connection.execute("""
-                    INSERT INTO site_faqs (site_id, question, answer, embedding) VALUES (%s, %s, %s, %s)
+                    INSERT INTO site_faqs (site_id, question, answer, embedding, embedding_profile) VALUES (%s, %s, %s, %s::public.vector, %s)
                     RETURNING id, question, answer
-                """, (site_id, question, answer, Jsonb(embedding))).fetchone()
+                """, (site_id, question, answer, json.dumps(embedding), profile)).fetchone()
             else:
                 row = connection.execute("""
-                    UPDATE site_faqs SET question = %s, answer = %s, embedding = %s
+                    UPDATE site_faqs SET question = %s, answer = %s, embedding = %s::public.vector, embedding_profile = %s
                     WHERE id = %s AND site_id = %s RETURNING id, question, answer
-                """, (question, answer, Jsonb(embedding), faq_id, site_id)).fetchone()
+                """, (question, answer, json.dumps(embedding), profile, faq_id, site_id)).fetchone()
             return ("saved", dict(row)) if row else ("missing", None)
 
     def delete_faq(self, site_id, faq_id):
@@ -114,7 +113,7 @@ class SiteStore:
             """, (job_id, now, site_id, now - 30, now - 480)).fetchone()
             return job["job_id"] if job else None
 
-    def finish_crawl(self, site_id, job_id, pages, chunks):
+    def finish_crawl(self, site_id, job_id, pages, chunks, profile):
         with self.database.connection() as connection:
             job = connection.execute("""
                 UPDATE indexed_sites
@@ -125,8 +124,8 @@ class SiteStore:
                 return
             connection.execute("DELETE FROM site_chunks WHERE site_id = %s", (site_id,))
             connection.cursor().executemany("""
-                INSERT INTO site_chunks (site_id, url, title, excerpt, embedding) VALUES (%s, %s, %s, %s, %s)
-            """, [(site_id, page.url, page.title, excerpt, Jsonb(vector)) for page, excerpt, vector in chunks])
+                INSERT INTO site_chunks (site_id, url, title, excerpt, embedding, embedding_profile) VALUES (%s, %s, %s, %s, %s::public.vector, %s)
+            """, [(site_id, page.url, page.title, excerpt, json.dumps(vector), profile) for page, excerpt, vector in chunks])
 
     def fail_crawl(self, site_id, job_id, message):
         with self.database.connection() as connection:
@@ -145,13 +144,29 @@ class SiteStore:
                 RETURNING id
             """, (hour, hour, site_id, hour)).fetchone() is not None
 
-    def chunks(self, site_id):
+    def relevant_chunks(self, site_id, profile, query, visitor_digest=None):
         with self.database.connection() as connection:
-            return connection.execute("""
-                SELECT id, title, url, excerpt, embedding FROM site_chunks WHERE site_id = %s
-                UNION ALL
-                SELECT -id, question, NULL, answer, embedding FROM site_faqs WHERE site_id = %s
-            """, (site_id, site_id)).fetchall()
+            rows = connection.execute("""
+                WITH candidates AS (
+                    SELECT title, url, excerpt, embedding FROM site_chunks
+                    WHERE site_id = %(site)s AND embedding_profile = %(profile)s
+                    UNION ALL
+                    SELECT question AS title, NULL AS url, answer AS excerpt, embedding FROM site_faqs
+                    WHERE site_id = %(site)s AND embedding_profile = %(profile)s
+                    UNION ALL
+                    SELECT d.title || ' · p. ' || c.page, NULL, c.excerpt, c.embedding
+                    FROM visitor_documents d JOIN visitor_document_chunks c ON c.document_id = d.id
+                    WHERE d.site_id = %(site)s AND d.visitor_digest = %(visitor)s
+                    AND d.embedding_profile = %(profile)s AND d.indexed_at IS NOT NULL
+                ), ranked AS (
+                    SELECT title, url, excerpt,
+                        CASE WHEN public.vector_dims(embedding) = public.vector_dims(%(query)s::public.vector)
+                             THEN embedding OPERATOR(public.<=>) %(query)s::public.vector END AS distance
+                    FROM candidates
+                )
+                SELECT title, url, excerpt FROM ranked WHERE distance <= 0.45 ORDER BY distance LIMIT 5
+            """, {"site": site_id, "profile": profile, "query": json.dumps(query), "visitor": visitor_digest})
+            return [{"id": index, **row} for index, row in enumerate(rows, start=1)]
 
     def indexed_pages(self, site_id):
         with self.database.connection() as connection:
@@ -159,3 +174,21 @@ class SiteStore:
                 "SELECT DISTINCT url, title FROM site_chunks WHERE site_id = %s ORDER BY url",
                 (site_id,),
             )]
+
+    def has_knowledge(self, site_id, profile, visitor_digest=None):
+        with self.database.connection() as connection:
+            return connection.execute("""
+                SELECT EXISTS (SELECT 1 FROM site_chunks WHERE site_id = %s AND embedding_profile = %s)
+                OR EXISTS (SELECT 1 FROM site_faqs WHERE site_id = %s AND embedding_profile = %s)
+                OR EXISTS (SELECT 1 FROM visitor_documents WHERE site_id = %s AND embedding_profile = %s
+                           AND visitor_digest = %s AND indexed_at IS NOT NULL) AS ready
+            """, (site_id, profile, site_id, profile, site_id, profile, visitor_digest)).fetchone()["ready"]
+
+    def platform_totals(self):
+        with self.database.connection() as connection:
+            return connection.execute("""
+                SELECT count(*) AS websites,
+                       count(*) FILTER (WHERE page_count > 0) AS indexed_websites,
+                       (SELECT count(*) FROM accounts) AS accounts
+                FROM indexed_sites
+            """).fetchone()

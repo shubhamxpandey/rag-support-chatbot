@@ -28,7 +28,7 @@ export default function Dashboard() {
   const [account, setAccount] = useState(null)
   const [loading, setLoading] = useState(true)
   const [sessionError, setSessionError] = useState('')
-  const [signingIn, setSigningIn] = useState(false)
+  const [signingIn, setSigningIn] = useState(() => new URLSearchParams(window.location.search).has('signin'))
   const [siteId, setSiteId] = useState(null)
 
   useEffect(() => {
@@ -56,7 +56,7 @@ export default function Dashboard() {
   }
 
   if (account && siteId) {
-    return <SitePanel key={siteId} siteId={siteId} onBack={() => setSiteId(null)} />
+    return <SitePanel key={siteId} siteId={siteId} canAdminister={['admin', 'super_admin'].includes(account.role)} onBack={() => setSiteId(null)} />
   }
   if (account) return <WebsiteList account={account} onOpen={setSiteId} onSignOut={signOut} sessionError={sessionError} />
 
@@ -85,6 +85,10 @@ export default function Dashboard() {
 function AccountForm({ signingIn, onAccess, sessionError }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [method, setMethod] = useState('password')
+  const [email, setEmail] = useState('')
+  const [codeSent, setCodeSent] = useState(false)
+  const useOtp = signingIn && method === 'otp'
 
   async function submit(event) {
     event.preventDefault()
@@ -92,8 +96,15 @@ function AccountForm({ signingIn, onAccess, sessionError }) {
     setBusy(true)
     setError('')
     try {
-      const authenticate = signingIn ? accountApi.signIn : accountApi.signUp
-      onAccess(await authenticate({ email: String(fields.get('email')).trim(), password: fields.get('password') }))
+      if (useOtp && !codeSent) {
+        await accountApi.sendCode(email.trim())
+        setCodeSent(true)
+      } else if (useOtp) {
+        onAccess(await accountApi.verifyCode(email.trim(), fields.get('code')))
+      } else {
+        const authenticate = signingIn ? accountApi.signIn : accountApi.signUp
+        onAccess(await authenticate({ email: email.trim(), password: fields.get('password') }))
+      }
     } catch (failure) {
       setError(failure.message)
     } finally {
@@ -101,19 +112,44 @@ function AccountForm({ signingIn, onAccess, sessionError }) {
     }
   }
 
+  function selectMethod(next) {
+    setMethod(next)
+    setCodeSent(false)
+    setError('')
+  }
+
   return (
     <section className="site-access">
       <h2>{signingIn ? 'Sign in to your dashboard' : 'Create your account'}</h2>
       <p>{signingIn ? 'Open your websites and manage their AI chatbots.' : 'Create an account to add a website and install your AI chatbot.'}</p>
+      {signingIn && (
+        <div className="site-auth-methods" role="group" aria-label="Sign-in method">
+          <button type="button" aria-pressed={!useOtp} onClick={() => selectMethod('password')} disabled={busy}>Password</button>
+          <button type="button" aria-pressed={useOtp} onClick={() => selectMethod('otp')} disabled={busy}>Email OTP</button>
+        </div>
+      )}
       <form className="site-fields" onSubmit={submit}>
         <label htmlFor="account-email">Email</label>
-        <input id="account-email" name="email" type="email" autoComplete="email" maxLength={254} required />
-        <label htmlFor="account-password">Password</label>
-        <input id="account-password" name="password" type="password" minLength={12} maxLength={128}
-          autoComplete={signingIn ? 'current-password' : 'new-password'} required />
-        {!signingIn && <small>Use at least 12 characters.</small>}
+        <input id="account-email" name="email" type="email" autoComplete="email" maxLength={254}
+          value={email} onChange={(event) => setEmail(event.target.value)} readOnly={useOtp && codeSent} required />
+        {useOtp ? codeSent && (
+          <>
+            <label htmlFor="account-code">One-time code</label>
+            <input id="account-code" name="code" inputMode="numeric" autoComplete="one-time-code"
+              pattern="[0-9]{6}" maxLength={6} placeholder="6 digits" required />
+            <small>If the account exists, check your email. The code expires after 10 minutes.</small>
+            <button type="button" className="site-button-secondary" disabled={busy} onClick={() => setCodeSent(false)}>Change email or request another code</button>
+          </>
+        ) : (
+          <>
+            <label htmlFor="account-password">Password</label>
+            <input id="account-password" name="password" type="password" minLength={12} maxLength={128}
+              autoComplete={signingIn ? 'current-password' : 'new-password'} required />
+            {!signingIn && <small>Use at least 12 characters.</small>}
+          </>
+        )}
         <button type="submit" className="site-button" disabled={busy}>
-          {busy ? 'Please wait…' : signingIn ? 'Sign in' : 'Create account'}
+          {busy ? 'Please wait…' : useOtp && !codeSent ? 'Send code' : signingIn ? 'Sign in' : 'Create account'}
         </button>
       </form>
       {(error || sessionError) && <p role="alert" className="site-error">{error || sessionError}</p>}
@@ -158,7 +194,10 @@ function WebsiteList({ account, onOpen, onSignOut, sessionError }) {
     <main className="site-dashboard site-onboarding">
       <header className="site-dashboard-header">
         <Brand />
-        <button type="button" className="site-button-secondary" onClick={onSignOut}>Sign out</button>
+        <div className="site-actions">
+          {['admin', 'super_admin'].includes(account.role) && <a className="site-button-secondary site-dashboard-link" href="/admin">Admin dashboard</a>}
+          <button type="button" className="site-button-secondary" onClick={onSignOut}>Sign out</button>
+        </div>
       </header>
       <div className="site-website-list">
         <header className="site-title">
@@ -232,7 +271,7 @@ function CopyValue({ id, label, value, multiline }) {
   )
 }
 
-function SitePanel({ siteId, onBack }) {
+function SitePanel({ siteId, canAdminister, onBack }) {
   const api = useMemo(() => websiteApi(siteId), [siteId])
   const [site, setSite] = useState(null)
   const [section, setSection] = useState('Install')
@@ -295,6 +334,7 @@ function SitePanel({ siteId, onBack }) {
             </button>
           ))}
         </nav>
+        {canAdminister && <a className="site-button-secondary site-dashboard-link" href="/admin">Admin dashboard</a>}
         <button type="button" className="site-button-secondary site-lock" onClick={onBack}>Your websites</button>
       </aside>
       <div className="site-overview">
