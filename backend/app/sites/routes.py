@@ -2,20 +2,21 @@ import http.client
 import logging
 import os
 import secrets
-import sqlite3
 from time import time
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from fastapi import Path as ApiPath
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.security import HTTPAuthorizationCredentials
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, UUID4
 
-from app.core.security import security
+from app.accounts.routes import Account
+from app.sites.answers import answer_question
+from app.sites.chat_store import ChatStore
 from app.sites.crawler import CrawlError, crawl_site, site_origin
 from app.sites.store import SiteStore
-from app.support.knowledge import article_chunks, matching_sources
-from app.support.routes import AI_ERRORS, Assist, prevent_caching
+from app.support.knowledge import article_chunks
+from app.support.routes import AI_ERRORS, Assist, ConversationID, Visitor, prevent_caching
 
 router = APIRouter(prefix="/sites", tags=["website chat"], dependencies=[Depends(prevent_caching)])
 logger = logging.getLogger(__name__)
@@ -26,8 +27,38 @@ class NewSite(BaseModel):
     url: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
 
 
+class LegacySiteClaim(BaseModel):
+    key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+
+
 class Question(BaseModel):
     message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
+class ChatMessage(Question):
+    client_id: UUID4
+
+
+class WidgetSettings(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] = ""
+    greeting: Annotated[str, StringConstraints(strip_whitespace=True, max_length=240)] = ""
+    accent_color: Annotated[str, StringConstraints(pattern=r"^#[0-9a-fA-F]{6}$")] = "#145a9a"
+    suggestions: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]] = Field(
+        default_factory=list, max_length=3,
+    )
+
+
+class Faq(BaseModel):
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
+def chat_store(request: Request):
+    return request.app.state.chat_store
+
+
+Chats = Annotated[ChatStore, Depends(chat_store)]
+Before = Annotated[int | None, Query(gt=0, le=2**63 - 1)]
 
 
 def site_store(request: Request):
@@ -35,7 +66,7 @@ def site_store(request: Request):
 
 
 Store = Annotated[SiteStore, Depends(site_store)]
-Credential = Annotated[HTTPAuthorizationCredentials, Depends(security)]
+SiteID = Annotated[int, ApiPath(gt=0, le=2**63 - 1)]
 
 
 def widget_script():
@@ -48,43 +79,109 @@ def site_summary(site):
     if status == "running" and time() - site["started_at"] >= 480:
         status, error = "error", "Indexing was interrupted. Start another crawl."
     return {
-        "name": site["name"], "origin": site["origin"], "public_key": site["public_key"],
+        "id": site["id"], "name": site["name"], "origin": site["origin"], "public_key": site["public_key"],
         "script_url": widget_script(), "status": status, "error": error,
         "page_count": site["page_count"], "indexed_at": site["indexed_at"],
     }
 
 
-def owner_site(store: Store, credentials: Credential):
-    site = store.owner_site(credentials.credentials)
+def owner_site(site_id: SiteID, store: Store, account: Account):
+    site = store.owner_site(account["id"], site_id)
     if site is None:
-        raise HTTPException(401, "Invalid dashboard access key.")
+        raise HTTPException(404, "Website not found.")
     return site
 
 
-Owner = Annotated[sqlite3.Row, Depends(owner_site)]
+Owner = Annotated[dict, Depends(owner_site)]
 
 
-@router.post("/admin/setup", status_code=201)
-def create_site(body: NewSite, store: Store, credentials: Credential):
-    enrollment = os.getenv("SITE_ENROLLMENT_KEY", "")
-    if not enrollment:
-        raise HTTPException(503, "Set SITE_ENROLLMENT_KEY to open dashboard registration.")
-    if not secrets.compare_digest(enrollment.encode(), credentials.credentials.encode()):
-        raise HTTPException(401, "Invalid enrollment key.")
+@router.get("/admin")
+def list_sites(store: Store, account: Account):
+    return {"sites": [site_summary(site) for site in store.list_sites(account["id"])]}
+
+
+@router.post("/admin", status_code=201)
+def create_site(body: NewSite, store: Store, account: Account):
     try:
         origin = site_origin(body.url)
     except CrawlError as error:
         raise HTTPException(422, str(error)) from None
-    result = store.create(body.name, origin)
-    if result is None:
-        raise HTTPException(409, "This installation has reached its website limit.")
-    site, owner_token = result
-    return {"site": site_summary(site), "owner_key": owner_token}
+    site = store.create(account["id"], body.name, origin)
+    if site is None:
+        raise HTTPException(409, "Your account has reached its website limit.")
+    return site_summary(site)
 
 
-@router.get("/admin/site")
+@router.post("/admin/claim")
+def claim_legacy_site(body: LegacySiteClaim, store: Store, account: Account):
+    site = store.claim_legacy_site(account["id"], body.key)
+    if not site:
+        raise HTTPException(404, "No unclaimed website matches that key.")
+    return site_summary(site)
+
+
+@router.get("/admin/{site_id}")
 def get_site(site: Owner, store: Store):
-    return {**site_summary(site), "pages": store.indexed_pages(site["id"])}
+    return {
+        **site_summary(site), "pages": store.indexed_pages(site["id"]),
+        "widget": store.widget_settings(site["id"]),
+    }
+
+
+@router.put("/admin/{site_id}/widget")
+def save_widget(body: WidgetSettings, site: Owner, store: Store):
+    settings = body.model_dump()
+    store.save_widget_settings(site["id"], settings)
+    return settings
+
+
+@router.get("/admin/{site_id}/faqs")
+def list_faqs(site: Owner, store: Store):
+    return {"faqs": store.faqs(site["id"])}
+
+
+async def save_faq(body: Faq, site, store, assist, faq_id=None):
+    try:
+        vector, = await assist.embed([f"{body.question}\n{body.answer}"], "RETRIEVAL_DOCUMENT")
+    except AI_ERRORS:
+        raise HTTPException(502, "Could not index this FAQ. Try again.") from None
+    status, faq = await run_in_threadpool(store.save_faq, site["id"], faq_id, body.question, body.answer, vector)
+    if status == "limited":
+        raise HTTPException(409, "This website supports up to 100 FAQs.")
+    if status == "missing":
+        raise HTTPException(404, "FAQ not found.")
+    return faq
+
+
+@router.post("/admin/{site_id}/faqs", status_code=201)
+async def create_faq(body: Faq, site: Owner, store: Store, assist: Assist):
+    return await save_faq(body, site, store, assist)
+
+
+@router.put("/admin/{site_id}/faqs/{faq_id}")
+async def update_faq(faq_id: ConversationID, body: Faq, site: Owner, store: Store, assist: Assist):
+    return await save_faq(body, site, store, assist, faq_id)
+
+
+@router.delete("/admin/{site_id}/faqs/{faq_id}")
+def delete_faq(faq_id: ConversationID, site: Owner, store: Store):
+    if not store.delete_faq(site["id"], faq_id):
+        raise HTTPException(404, "FAQ not found.")
+    return {"deleted": True}
+
+
+@router.get("/admin/{site_id}/conversations")
+def admin_conversations(site: Owner, chats: Chats, unanswered: bool = False,
+                        offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0):
+    return chats.conversations(site["id"], unanswered, offset)
+
+
+@router.get("/admin/{site_id}/conversations/{conversation_id}")
+def admin_conversation(conversation_id: ConversationID, site: Owner, chats: Chats, before: Before = None):
+    thread = chats.thread(site["id"], conversation_id=conversation_id, before=before)
+    if thread is None:
+        raise HTTPException(404, "Conversation not found.")
+    return thread
 
 
 async def index_website(store, site, job_id, assist, script_url):
@@ -109,7 +206,7 @@ async def index_website(store, site, job_id, assist, script_url):
         await run_in_threadpool(store.fail_crawl, site_id, job_id, "Indexing failed. Try again.")
 
 
-@router.post("/admin/crawl", status_code=202)
+@router.post("/admin/{site_id}/crawl", status_code=202)
 def start_crawl(tasks: BackgroundTasks, site: Owner, store: Store, assist: Assist):
     job_id = store.start_crawl(site["id"])
     if not job_id:
@@ -125,33 +222,69 @@ def installed_site(key: str, store: Store, parent_origin: Annotated[str, Header(
     return site
 
 
-Installed = Annotated[sqlite3.Row, Depends(installed_site)]
+Installed = Annotated[dict, Depends(installed_site)]
+
+
+def knowledge_ready(site):
+    return bool(site["page_count"] or site["has_faqs"])
 
 
 @router.get("/public/{key}")
 def widget_config(site: Installed):
-    return {"name": site["name"], "origin": site["origin"], "ready": bool(site["page_count"])}
+    settings = WidgetSettings.model_validate(site["settings"]) if site["settings"] else WidgetSettings()
+    return {"name": site["name"], "origin": site["origin"], "ready": knowledge_ready(site), "widget": settings}
+
+
+@router.get("/public/{key}/conversation")
+def visitor_conversation(site: Installed, visitor: Visitor, chats: Chats, before: Before = None):
+    return chats.thread(site["id"], visitor_digest=visitor, before=before) or {"turns": [], "has_more": False}
+
+
+@router.post("/public/{key}/messages")
+async def visitor_message(body: ChatMessage, site: Installed, visitor: Visitor, store: Store, chats: Chats, assist: Assist):
+    if not knowledge_ready(site):
+        raise HTTPException(409, "The website knowledge is still being set up.")
+    status, payload = await run_in_threadpool(chats.start_turn, site["id"], visitor, str(body.client_id), body.message)
+    if status == "complete":
+        return payload
+    if status != "started":
+        errors = {
+            "pending": "This conversation is still waiting for an answer.",
+            "conflict": "This message ID has already been used.",
+            "superseded": "A newer question has already been sent.",
+        }
+        raise HTTPException(409, errors[status])
+    turn_id, attempt, history = payload
+    if not await run_in_threadpool(store.charge_answer, site["id"]):
+        await run_in_threadpool(chats.fail_turn, turn_id, attempt)
+        raise HTTPException(429, "This site has reached its hourly chat limit. Try again later.")
+    try:
+        response = await answer_question(store, assist, site["id"], body.message, history)
+    except AI_ERRORS:
+        await run_in_threadpool(chats.fail_turn, turn_id, attempt)
+        raise HTTPException(502, "The chatbot is temporarily unavailable. Try again.") from None
+    saved = await run_in_threadpool(chats.finish_turn, turn_id, attempt, response)
+    if saved is None:
+        raise HTTPException(409, "A newer attempt is processing this question.")
+    return saved
+
+
+async def single_answer(body, site_id, store, assist):
+    if not await run_in_threadpool(store.charge_answer, site_id):
+        raise HTTPException(429, "This site has reached its hourly chat limit. Try again later.")
+    try:
+        return await answer_question(store, assist, site_id, body.message)
+    except AI_ERRORS:
+        raise HTTPException(502, "The chatbot is temporarily unavailable. Try again.") from None
+
+
+@router.post("/admin/{site_id}/preview")
+async def preview(body: Question, site: Owner, store: Store, assist: Assist):
+    return await single_answer(body, site["id"], store, assist)
 
 
 @router.post("/public/{key}/answer")
 async def answer(body: Question, site: Installed, store: Store, assist: Assist):
-    if not site["page_count"]:
+    if not knowledge_ready(site):
         raise HTTPException(409, "Website indexing is still pending.")
-    site_id = site["id"]
-    if not await run_in_threadpool(store.charge_answer, site_id):
-        raise HTTPException(429, "This site has reached its hourly chat limit. Try again later.")
-    rows = await run_in_threadpool(store.chunks, site_id)
-    fallback = {"reply": "I couldn’t find an answer on this website. Please contact the site’s support team.", "sources": []}
-    try:
-        query, = await assist.embed([body.message], "RETRIEVAL_QUERY")
-        sources = await run_in_threadpool(matching_sources, rows, query)
-        if not sources:
-            return fallback
-        result = await assist.draft([{"sender": "visitor", "body": body.message}], sources)
-    except AI_ERRORS:
-        raise HTTPException(502, "The chatbot is temporarily unavailable. Please try again.") from None
-
-    links = {source["url"]: {"title": source["title"], "url": source["url"]}
-             for source in sources if source["id"] in result.source_ids}
-    reply = result.reply.strip()
-    return {"reply": reply, "sources": list(links.values())} if links and 0 < len(reply) <= 4000 else fallback
+    return await single_answer(body, site["id"], store, assist)

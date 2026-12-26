@@ -55,6 +55,14 @@ class SupportStore:
                 CREATE INDEX IF NOT EXISTS conversations_queue ON conversations (status, updated_at DESC, id DESC);
             """)
 
+    def initialize_site_conversations(self):
+        # Older previews stored website and demo conversations in this table.
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(conversations)")}
+            if "site_id" not in columns:
+                connection.execute("ALTER TABLE conversations ADD COLUMN site_id INTEGER")
+
     def inbox(self, status, offset):
         with self.connect() as connection:
             rows = connection.execute("""
@@ -62,7 +70,7 @@ class SupportStore:
                     SELECT m.body FROM messages m WHERE m.conversation_id = c.id
                     ORDER BY m.id DESC LIMIT 1
                 ) AS preview
-                FROM conversations c WHERE c.status = ?
+                FROM conversations c WHERE c.site_id IS NULL AND c.status = ?
                 ORDER BY c.updated_at DESC, c.id DESC LIMIT 51 OFFSET ?
             """, (status, offset)).fetchall()
             return {"conversations": [dict(row) for row in rows[:50]], "has_more": len(rows) > 50}
@@ -120,7 +128,7 @@ class SupportStore:
     def set_status(self, conversation_id, status):
         with self.connect() as connection:
             row = connection.execute("""
-                UPDATE conversations SET status = ? WHERE id = ?
+                UPDATE conversations SET status = ? WHERE id = ? AND site_id IS NULL
                 RETURNING id, status, updated_at
             """, (status, conversation_id)).fetchone()
             return dict(row) if row is not None else None
@@ -184,8 +192,8 @@ class SupportStore:
     def _find(connection, conversation_id, visitor_key):
         if visitor_key is not None:
             return connection.execute("""
-                SELECT id, status, updated_at FROM conversations WHERE visitor_key = ?
+                SELECT id, status, updated_at FROM conversations WHERE visitor_key = ? AND site_id IS NULL
             """, (visitor_key,)).fetchone()
         return connection.execute("""
-            SELECT id, status, updated_at FROM conversations WHERE id = ?
+            SELECT id, status, updated_at FROM conversations WHERE id = ? AND site_id IS NULL
         """, (conversation_id,)).fetchone()

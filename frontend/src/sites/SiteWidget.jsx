@@ -1,31 +1,61 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { CloseOutlined, MessageFilled, RobotOutlined, SendOutlined } from '@ant-design/icons'
+import { CloseOutlined, MessageFilled } from '@ant-design/icons'
 import { usePolling } from '../support/usePolling'
+import { ChatPanel, chatTheme } from './ChatPanel'
 import { sitesApi } from './api'
-import '../chatbot/components/ChatbotWidget.scss'
 import './sites.css'
 
-const key = new URLSearchParams(window.location.search).get('key')
+const siteKey = new URLSearchParams(window.location.search).get('key')
+const sessionStorageKey = `website-chat-session:${siteKey}`
+
+function restoreSession() {
+  try {
+    return localStorage.getItem(sessionStorageKey) || ''
+  } catch {
+    return ''
+  }
+}
+
+function newSession() {
+  const token = crypto.randomUUID()
+  try {
+    localStorage.setItem(sessionStorageKey, token)
+  } catch {
+    // The current widget still works when the browser blocks iframe storage.
+  }
+  return token
+}
+
+function mergeTurns(previous, newest) {
+  const byId = new Map(previous.map((turn) => [turn.id, turn]))
+  for (const turn of newest) byId.set(turn.id, turn)
+  return [...byId.values()].sort((first, second) => first.id - second.id)
+}
 
 export default function SiteWidget() {
   const [site, setSite] = useState(null)
   const [open, setOpen] = useState(false)
+  const [session, setSession] = useState(restoreSession)
+  const [turns, setTurns] = useState([])
+  const [hasOlder, setHasOlder] = useState(false)
+  const [loaded, setLoaded] = useState(false)
   const [draft, setDraft] = useState('')
-  const [messages, setMessages] = useState([])
-  const [pending, setPending] = useState('')
+  const [sending, setSending] = useState(null)
   const [error, setError] = useState('')
-  const bottom = useRef(null)
+  const request = useRef(null)
+  const widget = useRef(null)
   const launcher = useRef(null)
-  const close = useRef(null)
   const interacted = useRef(false)
+  const loadingOlder = useRef(false)
+  const host = site?.origin
 
   useEffect(() => {
-    if (!key || window.parent === window) return
+    if (!siteKey || window.parent === window) return
     const controller = new AbortController()
 
     function configure(event) {
       if (event.source !== window.parent || event.data?.type !== 'site-chat:host') return
-      sitesApi.config(key, event.origin, AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]))
+      sitesApi.config(siteKey, event.origin, AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]))
         .then((data) => { if (!controller.signal.aborted && data.origin === event.origin) setSite(data) })
         .catch(() => {})
     }
@@ -38,120 +68,113 @@ export default function SiteWidget() {
     }
   }, [])
 
-  const host = site?.origin
   const refreshConfig = useCallback(async (signal, cancelled) => {
     try {
-      const data = await sitesApi.config(key, host, signal)
+      const data = await sitesApi.config(siteKey, host, signal)
       if (!cancelled.aborted) setSite(data)
     } catch {
-      // The next poll can recover from a transient failure.
+      // Keep the last successful settings during service interruptions.
     }
   }, [host])
   usePolling(refreshConfig, Boolean(host && open && !site.ready))
 
   useEffect(() => {
-    if (site) window.parent.postMessage({ type: 'site-chat:resize', open }, site.origin)
-    if (interacted.current) (open ? close : launcher).current?.focus()
-  }, [site, open])
+    if (!host || !open) return
+    const controller = new AbortController()
+    refreshConfig(AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]), controller.signal)
+    return () => controller.abort()
+  }, [host, open, refreshConfig])
+
+  const readThread = useCallback(async (signal, cancelled) => {
+    try {
+      const page = await sitesApi.thread(siteKey, host, session, null, signal)
+      if (cancelled.aborted) return
+      const saved = page.turns.find((turn) => turn.client_id === request.current?.client_id)
+      if (saved?.reply) {
+        request.current = null
+        setError('')
+      }
+      setTurns((previous) => mergeTurns(previous, page.turns))
+      if (!loaded) setHasOlder(page.has_more)
+      setLoaded(true)
+    } catch (failure) {
+      if (!cancelled.aborted) setError(failure.message)
+    }
+  }, [host, session, loaded])
+
+  const latest = turns.at(-1)
+  usePolling(readThread, Boolean(open && host && session && (!loaded || latest?.status === 'pending') && !sending))
 
   useEffect(() => {
-    if (open && bottom.current) {
-      const list = bottom.current.closest('[role="log"]')
-      list.scrollTop = list.scrollHeight
-    }
-  }, [messages, pending, open])
+    if (host) window.parent.postMessage({ type: 'site-chat:resize', open }, host)
+    if (interacted.current) (open ? widget.current?.querySelector('[aria-label="Close chat"]') : launcher.current)?.focus()
+  }, [host, open])
 
-  async function ask(event) {
-    event.preventDefault()
-    const question = draft.trim()
-    if (!site.ready || !question || pending) return
-    setError('')
-    setPending(question)
+  async function loadOlder() {
+    if (loadingOlder.current || !hasOlder) return
+    loadingOlder.current = true
     try {
-      const result = await sitesApi.answer(key, site.origin, question)
-      setMessages((previous) => [...previous, { sender: 'user', text: question }, { sender: 'ai', text: result.reply, sources: result.sources }])
-      setDraft('')
+      const page = await sitesApi.thread(siteKey, host, session, turns[0].id)
+      setTurns((previous) => mergeTurns(previous, page.turns))
+      setHasOlder(page.has_more)
     } catch (failure) {
       setError(failure.message)
     } finally {
-      setPending('')
+      loadingOlder.current = false
+    }
+  }
+
+  async function send(value, clientId) {
+    const message = value.trim()
+    if (!message || !site.ready || sending) return
+    const pending = { client_id: clientId ?? crypto.randomUUID(), message }
+    request.current = pending
+    setSending(pending)
+    setDraft('')
+    setError('')
+    const token = session || newSession()
+    if (!session) setSession(token)
+    try {
+      const turn = await sitesApi.send(siteKey, host, token, pending)
+      setTurns((previous) => mergeTurns(previous, [turn]))
+      request.current = null
+    } catch (failure) {
+      setError(failure.message)
+      setLoaded(false)
+    } finally {
+      setSending(null)
     }
   }
 
   if (!site) return null
+  const { title, greeting, accent_color: accentColor, suggestions } = site.widget
+  const displayedTurns = sending && !turns.some((turn) => turn.client_id === sending.client_id)
+    ? [...turns, { id: 'sending', client_id: sending.client_id, question: sending.message }]
+    : turns
+  const retry = error && request.current
+    ? request.current
+    : latest?.status === 'failed' ? { message: latest.question, client_id: latest.client_id } : null
 
   function toggle() {
     interacted.current = true
+    if (!open) setLoaded(false)
     setOpen(!open)
   }
 
-  const greeting = {
-    sender: 'ai',
-    text: site.ready ? `Hi! Ask me a question about ${site.name}.` : 'The website knowledge base is being set up. Please check back shortly.',
-  }
-
   return (
-    <div className="crm-chatbot-wrapper site-chat">
+    <div className="site-widget" style={chatTheme(accentColor)}>
       {open && (
-        <section className="crm-chatbot-window" aria-label={`${site.name} website chat`}>
-          <header className="crm-chatbot-header">
-            <div className="crm-chatbot-header__brand">
-              <span className="crm-chatbot-header__avatar"><RobotOutlined /></span>
-              <strong>{site.name}</strong>
-            </div>
-            <button className="site-chat-close" ref={close} type="button" onClick={toggle} aria-label="Close chat"><CloseOutlined /></button>
-          </header>
-          <div className="crm-chatbot-window__body">
-            <div className="crm-chatbot-message-list" role="log" aria-label="Chat messages">
-              <div className="crm-chatbot-message-list__content">
-                {[greeting, ...messages, ...(pending ? [{ sender: 'user', text: pending }] : [])].map((message, index) => (
-                  <div key={index} className={`crm-chatbot-message crm-chatbot-message--${message.sender}`}>
-                    {message.sender === 'ai' && <span className="crm-chatbot-message__avatar"><RobotOutlined /></span>}
-                    <div className="crm-chatbot-message__body">
-                      <div className="crm-chatbot-message__bubble">
-                        <div className="site-chat-text">{message.text}</div>
-                        {message.sources?.length > 0 && (
-                          <ul className="site-chat-sources">
-                            {message.sources.map((source) => (
-                              <li key={source.url}><a href={source.url} target="_blank" rel="noreferrer">{source.title}</a></li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-                {pending && <p className="site-chat-status" role="status">Looking through the website…</p>}
-                <div ref={bottom} />
-              </div>
-            </div>
-            {error && <p className="site-chat-error" role="alert">{error}</p>}
-            <form className="crm-chatbot-input" onSubmit={ask}>
-              <div className="crm-chatbot-input__box">
-                <textarea
-                  className="crm-chatbot-input__textarea"
-                  value={draft}
-                  aria-label="Your question"
-                  placeholder="Ask about this website…"
-                  rows={2}
-                  maxLength={1000}
-                  disabled={!site.ready || Boolean(pending)}
-                  onChange={(event) => setDraft(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                      event.preventDefault()
-                      event.currentTarget.form.requestSubmit()
-                    }
-                  }}
-                />
-                <button className="crm-chatbot-input__send-btn" type="submit" disabled={!site.ready || !draft.trim() || Boolean(pending)} aria-label="Send question"><SendOutlined /></button>
-              </div>
-              <div className="crm-chatbot-input__footer"><span>AI website assistant</span><span>{draft.length}/1000</span></div>
-            </form>
-          </div>
+        <section className="site-widget-window" ref={widget} aria-label={`${title || site.name} chat`}>
+          <ChatPanel title={title || site.name} accentColor={accentColor} suggestions={suggestions}
+            greeting={site.ready ? greeting || `Hi! Ask me a question about ${site.name}.` : 'The website knowledge is being set up. Please check back shortly.'}
+            turns={displayedTurns} draft={draft} onDraft={setDraft} onSend={send}
+            ready={site.ready && (!session || loaded)} working={Boolean(sending || latest?.status === 'pending')}
+            error={error} onClose={toggle} onOlder={hasOlder ? loadOlder : null}
+            onRetry={retry ? () => send(retry.message, retry.client_id) : null} />
         </section>
       )}
-      <button className={`crm-chatbot-launcher ${open ? 'is-open' : ''}`} ref={launcher} type="button" onClick={toggle} aria-label={open ? 'Close website chatbot' : 'Open website chatbot'}>
+      <button className="site-widget-launcher" ref={launcher} type="button" onClick={toggle}
+        aria-label={open ? 'Close website chatbot' : 'Open website chatbot'}>
         {open ? <CloseOutlined /> : <MessageFilled />}
       </button>
     </div>

@@ -1,16 +1,26 @@
 import os
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.main import app
 from app.support.knowledge import Draft
-from app.support.routes import support_assist
+from app.support.routes import init_support, router, support_assist
+
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.support_store = init_support()
+    app.state.support_store.initialize_site_conversations()
+    yield
+
+app = FastAPI(lifespan=lifespan)
+app.include_router(router)
 
 
 class TestAssist:

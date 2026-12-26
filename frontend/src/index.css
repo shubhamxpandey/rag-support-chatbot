@@ -1,75 +1,10 @@
 :root {
   font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  color: #0f172a;
-  background: #f8fafc;
+  color: #171c36;
+  background: #f7f8fc;
 }
 
-* {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-}
-
-.standalone-chatbot-page {
-  min-height: 100vh;
-  padding: 48px 24px;
-  background:
-    radial-gradient(circle at top right, rgba(37, 99, 235, 0.15), transparent 35%),
-    #f8fafc;
-}
-
-.standalone-chatbot-page__setup {
-  width: min(680px, 100%);
-  margin: 0 auto;
-  padding: 32px;
-  border: 1px solid #e2e8f0;
-  border-radius: 18px;
-  background: #ffffff;
-  box-shadow: 0 18px 50px rgba(15, 23, 42, 0.08);
-}
-
-.standalone-chatbot-page__setup h1 {
-  margin-top: 0;
-}
-
-.standalone-chatbot-page__setup p {
-  color: #475569;
-  line-height: 1.6;
-}
-
-.standalone-chatbot-page__setup label {
-  display: block;
-  margin: 24px 0 8px;
-  font-weight: 600;
-}
-
-.standalone-chatbot-page__setup textarea {
-  width: 100%;
-  padding: 12px;
-  border: 1px solid #cbd5e1;
-  border-radius: 10px;
-  resize: vertical;
-  font: inherit;
-}
-
-.standalone-chatbot-page__setup button {
-  margin-top: 12px;
-  padding: 10px 16px;
-  border: 0;
-  border-radius: 9px;
-  color: #ffffff;
-  background: #1d4ed8;
-  cursor: pointer;
-}
-
-.token-status {
-  display: block;
-  margin-top: 12px;
-  color: #64748b;
-}
-
-.token-status--saved {
-  color: #047857;
-}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.site-widget-page, .site-widget-page body, .site-widget-page #root { background: transparent; }
+:focus-visible { outline: 2px solid #6656df; outline-offset: 3px; }
