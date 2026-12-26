@@ -49,8 +49,11 @@ export const adminApi = {
 
 export const websitesApi = {
   list: (signal) => call('/sites/admin', { signal }),
+  deleted: (signal) => call('/sites/admin?deleted=true', { signal }),
+  remove: (id) => call(`/sites/admin/${id}`, { method: 'DELETE' }),
+  restore: (id) => call(`/sites/admin/${id}/restore`, { method: 'POST' }),
   create: (body) => call('/sites/admin', { body }),
-  claim: (key) => call('/sites/admin/claim', { body: { key } }),
+  validate: (url) => call('/sites/admin/validate', { body: { url } }),
 }
 
 export function websiteApi(siteId) {
@@ -64,6 +67,14 @@ export function websiteApi(siteId) {
       body, method: id ? 'PUT' : 'POST', timeout: 30000,
     }),
     deleteFaq: (id) => request(`/faqs/${id}`, { method: 'DELETE' }),
+    documents: (signal) => request('/documents', { signal }),
+    uploadDocument: (file) => {
+      const body = new FormData()
+      body.set('file', file)
+      return request('/documents', { body, timeout: 180000 })
+    },
+    deleteDocument: (id) => request(`/documents/${id}`, { method: 'DELETE' }),
+    visitors: (offset, signal) => request(`/visitors?offset=${offset}`, { signal }),
     conversations: (unanswered, offset, signal) =>
       request(`/conversations?unanswered=${unanswered}&offset=${offset}`, { signal }),
     adminThread: (id, before, signal) =>
@@ -78,17 +89,8 @@ export const sitesApi = {
     `/sites/public/${encodeURIComponent(key)}/conversation${before ? `?before=${before}` : ''}`,
     { origin, token, signal },
   ),
-  documents: (key, origin, token, signal) => call(`/sites/public/${encodeURIComponent(key)}/documents`, { origin, token, signal }),
-  uploadDocument: (key, origin, token, file) => {
-    const body = new FormData()
-    body.set('file', file)
-    return call(`/sites/public/${encodeURIComponent(key)}/documents`, { origin, token, body, timeout: 180000 })
-  },
-  deleteDocument: (key, origin, token, id) => call(`/sites/public/${encodeURIComponent(key)}/documents/${id}`, {
-    origin, token, method: 'DELETE',
-  }),
-  visit: (key, origin, token) => call(`/sites/public/${encodeURIComponent(key)}/visit`, {
-    origin, token, method: 'POST',
+  visit: (key, origin, token, path) => call(`/sites/public/${encodeURIComponent(key)}/visit`, {
+    origin, token, body: { path },
   }),
   send: (key, origin, token, body) => call(`/sites/public/${encodeURIComponent(key)}/messages`, {
     origin, token, body, timeout: 70000,

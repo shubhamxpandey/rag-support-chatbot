@@ -13,6 +13,7 @@ from app.support.knowledge import KnowledgeUnavailable, SupportAssist
 
 logger = logging.getLogger(__name__)
 MODEL_TIMEOUT = 12
+TRANSIENT_GEMINI_STATUS = {500, 502, 503, 504}
 
 
 class ModelRefusal(Exception):
@@ -97,6 +98,19 @@ async def gemini_generation(choice, key, payload, schema, instruction, max_token
     return response.text
 
 
+async def generate_with_retry(choice, key, payload, schema, instruction, max_tokens):
+    if choice.provider != "gemini":
+        return await http_generation(choice, key, payload, schema, instruction, max_tokens)
+    try:
+        return await gemini_generation(choice, key, payload, schema, instruction, max_tokens)
+    except APIError as error:
+        if error.code not in TRANSIENT_GEMINI_STATUS:
+            raise
+    # A brief upstream outage can recover before the configured fallback is needed.
+    await asyncio.sleep(0.3)
+    return await gemini_generation(choice, key, payload, schema, instruction, max_tokens)
+
+
 class WebsiteAssist(SupportAssist):
     def __init__(self, settings, provider_keys=None):
         self.provider_keys = provider_keys if provider_keys is not None else {
@@ -123,10 +137,9 @@ class WebsiteAssist(SupportAssist):
             key = self.provider_keys.get(choice.provider, "")
             if not key:
                 continue
-            generate = gemini_generation if choice.provider == "gemini" else http_generation
             try:
                 content = await asyncio.wait_for(
-                    generate(choice, key, payload, schema, instruction, max_tokens), timeout=MODEL_TIMEOUT,
+                    generate_with_retry(choice, key, payload, schema, instruction, max_tokens), timeout=MODEL_TIMEOUT,
                 )
                 if not isinstance(content, str) or not content.strip():
                     raise KnowledgeUnavailable("The model returned no usable output.")
@@ -136,5 +149,9 @@ class WebsiteAssist(SupportAssist):
             except (asyncio.TimeoutError, httpx.HTTPError, APIError, KnowledgeUnavailable, ValidationError,
                     KeyError, IndexError, TypeError, ValueError) as error:
                 self.failed_providers.add(choice.provider)
-                logger.warning("Generation failed for %s (%s)", choice.provider, type(error).__name__)
+                status = error.code if isinstance(error, APIError) else (
+                    error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+                )
+                logger.warning("Generation failed for %s/%s (%s, HTTP status: %s)",
+                               choice.provider, choice.model, type(error).__name__, status)
         raise KnowledgeUnavailable("No configured answer model completed the request.")

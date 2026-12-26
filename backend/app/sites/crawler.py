@@ -68,12 +68,12 @@ class Fetched:
 
 
 class WebsiteFetcher:
-    def __init__(self, origin: str, fetch_limit=80):
+    def __init__(self, origin: str, fetch_limit=80, time_limit=90):
         self.origin = origin
         self.host = urlsplit(origin).hostname
         self.address = public_address(self.host)
         self.remaining = fetch_limit
-        self.deadline = monotonic() + 90
+        self.deadline = monotonic() + time_limit
 
     def fetch(self, url: str, allowed=None) -> Fetched:
         for _ in range(5):

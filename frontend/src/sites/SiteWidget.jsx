@@ -3,7 +3,6 @@ import { CloseOutlined, MessageFilled } from '@ant-design/icons'
 import { usePolling } from '../support/usePolling'
 import { ChatPanel, chatTheme } from './ChatPanel'
 import { sitesApi } from './api'
-import PdfAttachments from './PdfAttachments'
 import './sites.css'
 
 const siteKey = new URLSearchParams(window.location.search).get('key')
@@ -43,9 +42,7 @@ export default function SiteWidget() {
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(null)
   const [error, setError] = useState('')
-  const [documents, setDocuments] = useState([])
-  const [documentError, setDocumentError] = useState('')
-  const [documentAction, setDocumentAction] = useState(null)
+  const [pagePath, setPagePath] = useState(null)
   const request = useRef(null)
   const sessionCache = useRef('')
   const widget = useRef(null)
@@ -53,7 +50,7 @@ export default function SiteWidget() {
   const interacted = useRef(false)
   const loadingOlder = useRef(false)
   const host = site?.origin
-  const hasKnowledge = Boolean(site?.ready || documents.some((document) => document.ready))
+  const hasKnowledge = Boolean(site?.ready)
 
   useEffect(() => {
     if (!siteKey || window.parent === window) return
@@ -62,7 +59,12 @@ export default function SiteWidget() {
     function configure(event) {
       if (event.source !== window.parent || event.data?.type !== 'site-chat:host') return
       sitesApi.config(siteKey, event.origin, AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]))
-        .then((data) => { if (!controller.signal.aborted && data.origin === event.origin) setSite(data) })
+        .then((data) => {
+          if (controller.signal.aborted || data.origin !== event.origin) return
+          const path = event.data.path
+          if (typeof path === 'string' && path.length <= 512 && /^\/(?!\/)[^?#]*$/.test(path)) setPagePath(path)
+          setSite(data)
+        })
         .catch(() => {})
     }
 
@@ -82,25 +84,24 @@ export default function SiteWidget() {
   }, [host, session])
 
   useEffect(() => {
-    if (host && session) sitesApi.visit(siteKey, host, session).catch(() => {})
-  }, [host, session])
+    if (host && session) sitesApi.visit(siteKey, host, session, pagePath).catch(() => {})
+  }, [host, session, pagePath])
+
+  const hideUnavailable = useCallback(() => {
+    if (host) window.parent.postMessage({ type: 'site-chat:unavailable' }, host)
+    setOpen(false)
+    setSite(null)
+  }, [host])
 
   const refreshConfig = useCallback(async (signal, cancelled) => {
     try {
       const data = await sitesApi.config(siteKey, host, signal)
       if (!cancelled.aborted) setSite(data)
-    } catch {
-      // Keep the last successful settings during service interruptions.
+    } catch (failure) {
+      if (!cancelled.aborted && failure.status === 404) hideUnavailable()
     }
-  }, [host])
-  usePolling(refreshConfig, Boolean(host && open && !site.ready))
-
-  useEffect(() => {
-    if (!host || !open) return
-    const controller = new AbortController()
-    refreshConfig(AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]), controller.signal)
-    return () => controller.abort()
-  }, [host, open, refreshConfig])
+  }, [host, hideUnavailable])
+  usePolling(refreshConfig, Boolean(host && open), site?.ready ? 15000 : 3000)
 
   const readThread = useCallback(async (signal, cancelled) => {
     try {
@@ -115,9 +116,11 @@ export default function SiteWidget() {
       if (!loaded) setHasOlder(page.has_more)
       setLoaded(true)
     } catch (failure) {
-      if (!cancelled.aborted) setError(failure.message)
+      if (cancelled.aborted) return
+      if (failure.status === 404) hideUnavailable()
+      else setError(failure.message)
     }
-  }, [host, session, loaded])
+  }, [host, session, loaded, hideUnavailable])
 
   const latest = turns.at(-1)
   usePolling(readThread, Boolean(open && host && session && (!loaded || latest?.status === 'pending') && !sending))
@@ -126,45 +129,6 @@ export default function SiteWidget() {
     if (host) window.parent.postMessage({ type: 'site-chat:resize', open }, host)
     if (interacted.current) (open ? widget.current?.querySelector('[aria-label="Close chat"]') : launcher.current)?.focus()
   }, [host, open])
-
-  useEffect(() => {
-    if (!open || !host || !session) return
-    const controller = new AbortController()
-    sitesApi.documents(siteKey, host, session, controller.signal)
-      .then((data) => { if (!controller.signal.aborted) setDocuments(data.documents) })
-      .catch((failure) => { if (!controller.signal.aborted) setDocumentError(failure.message) })
-    return () => controller.abort()
-  }, [open, host, session])
-
-  async function upload(file) {
-    setDocumentError('')
-    if (file.size > 8 * 1024 * 1024) {
-      setDocumentError('Upload a PDF up to 8 MB.')
-      return
-    }
-    setDocumentAction('upload')
-    try {
-      const document = await sitesApi.uploadDocument(siteKey, host, session, file)
-      setDocuments((previous) => [...previous, document])
-    } catch (failure) {
-      setDocumentError(failure.message)
-    } finally {
-      setDocumentAction(null)
-    }
-  }
-
-  async function removeDocument(id) {
-    setDocumentError('')
-    setDocumentAction('remove')
-    try {
-      await sitesApi.deleteDocument(siteKey, host, session, id)
-      setDocuments((previous) => previous.filter((document) => document.id !== id))
-    } catch (failure) {
-      setDocumentError(failure.message)
-    } finally {
-      setDocumentAction(null)
-    }
-  }
 
   async function loadOlder() {
     if (loadingOlder.current || !hasOlder) return
@@ -182,7 +146,7 @@ export default function SiteWidget() {
 
   async function send(value, clientId) {
     const message = value.trim()
-    if (!message || !hasKnowledge || sending || documentAction) return
+    if (!message || !hasKnowledge || sending) return
     const pending = { client_id: clientId ?? crypto.randomUUID(), message }
     request.current = pending
     setSending(pending)
@@ -195,7 +159,8 @@ export default function SiteWidget() {
       setTurns((previous) => mergeTurns(previous, [turn]))
       request.current = null
     } catch (failure) {
-      setError(failure.message)
+      if (failure.status === 404) hideUnavailable()
+      else setError(failure.message)
       setLoaded(false)
     } finally {
       setSending(null)
@@ -203,7 +168,7 @@ export default function SiteWidget() {
   }
 
   if (!site) return null
-  const { title, greeting, accent_color: accentColor, suggestions } = site.widget
+  const { title, subtitle, logo, greeting, accent_color: accentColor, suggestions } = site.widget
   const displayedTurns = sending && !turns.some((turn) => turn.client_id === sending.client_id)
     ? [...turns, { id: 'sending', client_id: sending.client_id, question: sending.message }]
     : turns
@@ -221,13 +186,10 @@ export default function SiteWidget() {
     <div className="site-widget" style={chatTheme(accentColor)}>
       {open && (
         <section className="site-widget-window" ref={widget} aria-label={`${title || site.name} chat`}>
-          <ChatPanel title={title || site.name} accentColor={accentColor} suggestions={suggestions}
-            greeting={hasKnowledge ? greeting || `Hi! Ask me a question about ${site.name}.` : 'Attach a PDF to ask a question while the website knowledge is being set up.'}
+          <ChatPanel title={title || site.name} subtitle={subtitle} logo={logo} accentColor={accentColor} suggestions={suggestions}
+            greeting={hasKnowledge ? greeting || `Hi! Ask me a question about ${site.name}.` : 'This assistant is being set up. Please check back soon.'}
             turns={displayedTurns} draft={draft} onDraft={setDraft} onSend={send}
-            ready={hasKnowledge && !documentAction && (!session || loaded)} working={Boolean(sending || latest?.status === 'pending')}
-            attachments={<PdfAttachments documents={documents}
-              busy={documentAction || (!session || sending || latest?.status === 'pending' ? 'waiting' : null)}
-              error={documentError} onUpload={upload} onRemove={removeDocument} />}
+            ready={hasKnowledge && (!session || loaded)} working={Boolean(sending || latest?.status === 'pending')}
             error={error} onClose={toggle} onOlder={hasOlder ? loadOlder : null}
             onRetry={retry ? () => send(retry.message, retry.client_id) : null} />
         </section>

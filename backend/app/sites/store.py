@@ -9,14 +9,18 @@ class SiteStore:
     def __init__(self, database):
         self.database = database
 
+    @staticmethod
+    def _has_website_capacity(connection, owner_id):
+        count = connection.execute("""
+            SELECT count(*) AS total FROM indexed_sites WHERE owner_id = %s AND deleted_at IS NULL
+        """, (owner_id,)).fetchone()
+        return count["total"] < 30
+
     def create(self, owner_id, name, origin):
         public_key = "site_" + secrets.token_urlsafe(18)
         with self.database.connection() as connection:
             connection.execute("SELECT id FROM accounts WHERE id = %s FOR UPDATE", (owner_id,))
-            count = connection.execute(
-                "SELECT count(*) AS total FROM indexed_sites WHERE owner_id = %s", (owner_id,)
-            ).fetchone()
-            if count["total"] >= 30:
+            if not self._has_website_capacity(connection, owner_id):
                 return None
             return connection.execute("""
                 INSERT INTO indexed_sites (owner_id, name, origin, public_key)
@@ -26,14 +30,42 @@ class SiteStore:
     def owner_site(self, owner_id, site_id):
         with self.database.connection() as connection:
             return connection.execute(
-                "SELECT * FROM indexed_sites WHERE owner_id = %s AND id = %s", (owner_id, site_id)
+                "SELECT * FROM indexed_sites WHERE owner_id = %s AND id = %s AND deleted_at IS NULL", (owner_id, site_id)
             ).fetchone()
 
-    def list_sites(self, owner_id):
+    def list_sites(self, owner_id, *, deleted=False):
         with self.database.connection() as connection:
             return connection.execute(
-                "SELECT * FROM indexed_sites WHERE owner_id = %s ORDER BY id", (owner_id,)
+                """SELECT * FROM indexed_sites WHERE owner_id = %s
+                AND (deleted_at IS NOT NULL) = %s ORDER BY id""", (owner_id, deleted)
             ).fetchall()
+
+    def soft_delete(self, owner_id, site_id):
+        with self.database.connection() as connection:
+            site = connection.execute("""
+                UPDATE indexed_sites SET deleted_at = COALESCE(deleted_at, now()),
+                    status = CASE WHEN status <> 'running' THEN status WHEN page_count > 0 THEN 'ready' ELSE 'idle' END,
+                    job_id = NULL, started_at = 0
+                WHERE owner_id = %s AND id = %s RETURNING id
+            """, (owner_id, site_id)).fetchone()
+            return site is not None
+
+    def restore(self, owner_id, site_id):
+        with self.database.connection() as connection:
+            connection.execute("SELECT id FROM accounts WHERE id = %s FOR UPDATE", (owner_id,))
+            site = connection.execute("""
+                SELECT * FROM indexed_sites WHERE owner_id = %s AND id = %s FOR UPDATE
+            """, (owner_id, site_id)).fetchone()
+            if not site:
+                return "missing", None
+            if site["deleted_at"] is None:
+                return "restored", site
+            if not self._has_website_capacity(connection, owner_id):
+                return "limited", None
+            restored = connection.execute("""
+                UPDATE indexed_sites SET deleted_at = NULL WHERE id = %s RETURNING *
+            """, (site_id,)).fetchone()
+            return "restored", restored
 
     def claim_legacy_site(self, owner_id, key):
         digest = hashlib.sha256(key.encode()).hexdigest()
@@ -48,7 +80,7 @@ class SiteStore:
             return connection.execute("""
                 SELECT s.id, s.name, s.origin, w.settings
                 FROM indexed_sites s LEFT JOIN site_widget_settings w ON w.site_id = s.id
-                WHERE s.public_key = %s
+                WHERE s.public_key = %s AND s.deleted_at IS NULL
             """, (public_key,)).fetchone()
 
     def widget_settings(self, site_id):
@@ -60,10 +92,11 @@ class SiteStore:
 
     def save_widget_settings(self, site_id, settings):
         with self.database.connection() as connection:
-            connection.execute("""
+            return connection.execute("""
                 INSERT INTO site_widget_settings (site_id, settings) VALUES (%s, %s)
-                ON CONFLICT (site_id) DO UPDATE SET settings = excluded.settings
-            """, (site_id, Jsonb(settings)))
+                ON CONFLICT (site_id) DO UPDATE SET settings = site_widget_settings.settings || excluded.settings
+                RETURNING settings
+            """, (site_id, Jsonb(settings))).fetchone()["settings"]
 
     def faqs(self, site_id):
         with self.database.connection() as connection:
@@ -101,14 +134,14 @@ class SiteStore:
         with self.database.connection() as connection:
             connection.execute("SELECT pg_advisory_xact_lock(81023002)")
             active_count = connection.execute(
-                "SELECT count(*) AS total FROM indexed_sites WHERE status = 'running' AND started_at > %s",
+                "SELECT count(*) AS total FROM indexed_sites WHERE deleted_at IS NULL AND status = 'running' AND started_at > %s",
                 (now - 480,),
             ).fetchone()
             if active_count["total"] >= 2:
                 return None
             job = connection.execute("""
                 UPDATE indexed_sites SET status = 'running', job_id = %s, started_at = %s, error = NULL
-                WHERE id = %s AND started_at <= %s
+                WHERE id = %s AND deleted_at IS NULL AND started_at <= %s
                 AND (status != 'running' OR started_at <= %s) RETURNING job_id
             """, (job_id, now, site_id, now - 30, now - 480)).fetchone()
             return job["job_id"] if job else None
@@ -118,7 +151,7 @@ class SiteStore:
             job = connection.execute("""
                 UPDATE indexed_sites
                 SET status = 'ready', indexed_at = %s, page_count = %s, job_id = NULL
-                WHERE id = %s AND job_id = %s RETURNING id
+                WHERE id = %s AND deleted_at IS NULL AND job_id = %s RETURNING id
             """, (int(time()), len(pages), site_id, job_id)).fetchone()
             if job is None:
                 return
@@ -131,7 +164,7 @@ class SiteStore:
         with self.database.connection() as connection:
             connection.execute("""
                 UPDATE indexed_sites SET status = 'error', error = %s, job_id = NULL
-                WHERE id = %s AND job_id = %s
+                WHERE id = %s AND deleted_at IS NULL AND job_id = %s
             """, (message, site_id, job_id))
 
     def charge_answer(self, site_id):
@@ -140,11 +173,11 @@ class SiteStore:
             return connection.execute("""
                 UPDATE indexed_sites
                 SET answer_count = CASE WHEN answer_hour = %s THEN answer_count + 1 ELSE 1 END, answer_hour = %s
-                WHERE id = %s AND (answer_hour <> %s OR answer_count < 60)
+                WHERE id = %s AND deleted_at IS NULL AND (answer_hour <> %s OR answer_count < 60)
                 RETURNING id
             """, (hour, hour, site_id, hour)).fetchone() is not None
 
-    def relevant_chunks(self, site_id, profile, query, visitor_digest=None):
+    def relevant_chunks(self, site_id, profile, query):
         with self.database.connection() as connection:
             rows = connection.execute("""
                 WITH candidates AS (
@@ -155,8 +188,8 @@ class SiteStore:
                     WHERE site_id = %(site)s AND embedding_profile = %(profile)s
                     UNION ALL
                     SELECT d.title || ' · p. ' || c.page, NULL, c.excerpt, c.embedding
-                    FROM visitor_documents d JOIN visitor_document_chunks c ON c.document_id = d.id
-                    WHERE d.site_id = %(site)s AND d.visitor_digest = %(visitor)s
+                    FROM site_documents d JOIN site_document_chunks c ON c.document_id = d.id
+                    WHERE d.site_id = %(site)s
                     AND d.embedding_profile = %(profile)s AND d.indexed_at IS NOT NULL
                 ), ranked AS (
                     SELECT title, url, excerpt,
@@ -165,24 +198,24 @@ class SiteStore:
                     FROM candidates
                 )
                 SELECT title, url, excerpt FROM ranked WHERE distance <= 0.45 ORDER BY distance LIMIT 5
-            """, {"site": site_id, "profile": profile, "query": json.dumps(query), "visitor": visitor_digest})
+            """, {"site": site_id, "profile": profile, "query": json.dumps(query)})
             return [{"id": index, **row} for index, row in enumerate(rows, start=1)]
 
     def indexed_pages(self, site_id):
         with self.database.connection() as connection:
             return [dict(row) for row in connection.execute(
-                "SELECT DISTINCT url, title FROM site_chunks WHERE site_id = %s ORDER BY url",
+                "SELECT url, min(title) AS title, count(*) AS chunks FROM site_chunks WHERE site_id = %s GROUP BY url ORDER BY url",
                 (site_id,),
             )]
 
-    def has_knowledge(self, site_id, profile, visitor_digest=None):
+    def has_knowledge(self, site_id, profile):
         with self.database.connection() as connection:
             return connection.execute("""
                 SELECT EXISTS (SELECT 1 FROM site_chunks WHERE site_id = %s AND embedding_profile = %s)
                 OR EXISTS (SELECT 1 FROM site_faqs WHERE site_id = %s AND embedding_profile = %s)
-                OR EXISTS (SELECT 1 FROM visitor_documents WHERE site_id = %s AND embedding_profile = %s
-                           AND visitor_digest = %s AND indexed_at IS NOT NULL) AS ready
-            """, (site_id, profile, site_id, profile, site_id, profile, visitor_digest)).fetchone()["ready"]
+                OR EXISTS (SELECT 1 FROM site_documents WHERE site_id = %s AND embedding_profile = %s
+                           AND indexed_at IS NOT NULL) AS ready
+            """, (site_id, profile, site_id, profile, site_id, profile)).fetchone()["ready"]
 
     def platform_totals(self):
         with self.database.connection() as connection:
@@ -190,5 +223,5 @@ class SiteStore:
                 SELECT count(*) AS websites,
                        count(*) FILTER (WHERE page_count > 0) AS indexed_websites,
                        (SELECT count(*) FROM accounts) AS accounts
-                FROM indexed_sites
+                FROM indexed_sites WHERE deleted_at IS NULL
             """).fetchone()

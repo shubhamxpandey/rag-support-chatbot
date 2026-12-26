@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 
-export function usePolling(load, active = true) {
+export function usePolling(load, active = true, interval = 3000) {
   const [revision, setRevision] = useState(0)
   const refresh = useCallback(() => setRevision((value) => value + 1), [])
 
@@ -12,7 +12,7 @@ export function usePolling(load, active = true) {
     const poll = async () => {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)])
       const more = await load(signal, controller.signal)
-      if (!controller.signal.aborted) timer = setTimeout(poll, more ? 0 : 3000)
+      if (!controller.signal.aborted) timer = setTimeout(poll, more ? 0 : interval)
     }
     poll()
 
@@ -20,7 +20,7 @@ export function usePolling(load, active = true) {
       controller.abort()
       clearTimeout(timer)
     }
-  }, [active, load, revision])
+  }, [active, load, revision, interval])
 
   return refresh
 }

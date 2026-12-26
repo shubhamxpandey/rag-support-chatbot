@@ -1,5 +1,6 @@
 import secrets
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from time import time
 
 from pymongo import DESCENDING, ReturnDocument
@@ -11,6 +12,10 @@ REPLY_LEASE_SECONDS = 90
 TURN_PAGE_SIZE = 50
 
 
+def visitor_label(site_id, digest):
+    return sha256(f"visitor-label:{site_id}:{digest}".encode()).hexdigest()[:10].upper()
+
+
 class ChatStore:
     def __init__(self, client, database):
         self.client = client
@@ -18,6 +23,7 @@ class ChatStore:
         self.turn_collection = database["turns"]
         self.counters = database["counters"]
         self.visits = database["widget_visits"]
+        self.visitors = database["site_visitors"]
 
     def initialize(self):
         self.conversation_collection.create_index([("site_id", 1), ("visitor_digest", 1)], unique=True)
@@ -26,15 +32,46 @@ class ChatStore:
         self.conversation_collection.create_index([("site_id", 1), ("latest.id", -1)])
         self.conversation_collection.create_index([("site_id", 1), ("unanswered.id", -1)])
         self.visits.create_index("day")
+        self.visitors.create_index([("site_id", 1), ("last_seen", -1), ("_id", 1)])
 
-    def record_visit(self, site_id, visitor_digest):
-        day = datetime.now(timezone.utc).date().isoformat()
+    def record_visit(self, site_id, visitor_digest, path=None, *, reviewable=None):
+        now = datetime.now(timezone.utc)
+        day = now.date().isoformat()
         visit_id = f"{day}:{site_id}:{visitor_digest}"
-        try:
-            self.visits.update_one({"_id": visit_id}, {"$setOnInsert": {"day": day}}, upsert=True)
-        except DuplicateKeyError:
-            # Two simultaneous opens can race on the same browser's first visit.
-            pass
+        self.visits.update_one({"_id": visit_id}, {"$setOnInsert": {"day": day}}, upsert=True)
+        digest = reviewable or self.reviewable_digest(site_id, visitor_digest)
+        self.visitors.update_one(
+            {"_id": f"{site_id}:{digest}"},
+            {
+                "$setOnInsert": {"site_id": site_id, "visitor_id": visitor_label(site_id, digest),
+                                 "visitor_digest": digest, "first_seen": now.timestamp()},
+                "$max": {"last_seen": now.timestamp()},
+                **({"$set": {"last_page": path}} if path else {}),
+            },
+            upsert=True,
+        )
+
+    def site_visitors(self, site_id, offset):
+        rows = list(self.visitors.aggregate([
+            {"$match": {"site_id": site_id}},
+            {"$sort": {"last_seen": -1, "_id": 1}},
+            {"$skip": offset},
+            {"$limit": 21},
+            {"$lookup": {
+                "from": "conversations",
+                "let": {"digest": "$visitor_digest"},
+                "pipeline": [
+                    {"$match": {"site_id": site_id, "private_documents": {"$ne": True},
+                                "latest.id": {"$exists": True},
+                                "$expr": {"$eq": ["$visitor_digest", "$$digest"]}}},
+                    {"$project": {"_id": 1}},
+                ],
+                "as": "conversation",
+            }},
+            {"$project": {"_id": 0, "visitor_id": 1, "first_seen": 1, "last_seen": 1, "last_page": 1,
+                          "conversation_id": {"$arrayElemAt": ["$conversation._id", 0]}}},
+        ]))
+        return {"visitors": rows[:20], "has_more": len(rows) > 20}
 
     def platform_stats(self, days):
         today = datetime.now(timezone.utc).date()
@@ -102,10 +139,13 @@ class ChatStore:
                 callback, read_concern=ReadConcern("snapshot"), write_concern=WriteConcern("majority"),
             )
 
-    def protect_visitor_documents(self, site_id, visitor_digest):
-        self.conversation_collection.update_one(
-            {"_id": self._conversation_id(site_id, visitor_digest)}, {"$set": {"private_documents": True}},
+    def reviewable_digest(self, site_id, visitor_digest):
+        legacy_private = self.conversation_collection.find_one(
+            {"site_id": site_id, "visitor_digest": visitor_digest, "private_documents": True}, {"_id": 1},
         )
+        if legacy_private:
+            return sha256(f"reviewable-chat:{site_id}:{visitor_digest}".encode()).hexdigest()
+        return visitor_digest
 
     def start_turn(self, site_id, visitor_digest, client_id, question):
         conversation_id = self._conversation_id(site_id, visitor_digest)
@@ -160,8 +200,8 @@ class ChatStore:
 
         return self._transaction(reserve)
 
-    def finish_turn(self, turn_id, attempt, answer):
-        outcome = "answered" if answer["sources"] else "unanswered"
+    def finish_turn(self, turn_id, attempt, answer, *, outcome=None):
+        outcome = outcome or ("answered" if answer["sources"] else "unanswered")
 
         def complete(session):
             turn = self.turn_collection.find_one({"_id": turn_id, "attempt": attempt}, session=session)
@@ -196,7 +236,7 @@ class ChatStore:
             selector.update({"_id": conversation_id, "private_documents": {"$ne": True}})
         else:
             selector["visitor_digest"] = visitor_digest
-        conversation = self.conversation_collection.find_one(selector, {"_id": 1})
+        conversation = self.conversation_collection.find_one(selector, {"_id": 1, "visitor_digest": 1})
         if not conversation:
             return None
         query = {"conversation_id": conversation["_id"]}
@@ -204,6 +244,7 @@ class ChatStore:
             query["_id"] = {"$lt": before}
         rows = list(self.turn_collection.find(query).sort("_id", DESCENDING).limit(TURN_PAGE_SIZE + 1))
         return {
+            "visitor_id": visitor_label(site_id, conversation["visitor_digest"]),
             "turns": [self._turn(row) for row in reversed(rows[:TURN_PAGE_SIZE])],
             "has_more": len(rows) > TURN_PAGE_SIZE,
         }
@@ -211,11 +252,12 @@ class ChatStore:
     def conversations(self, site_id, unanswered, offset):
         field = "unanswered" if unanswered else "latest"
         rows = list(self.conversation_collection.find(
-            {"site_id": site_id, "private_documents": {"$ne": True}, f"{field}.id": {"$exists": True}}, {field: 1},
+            {"site_id": site_id, "private_documents": {"$ne": True}, f"{field}.id": {"$exists": True}}, {field: 1, "visitor_digest": 1},
         ).sort(f"{field}.id", DESCENDING).skip(offset).limit(21))
         return {
             "conversations": [
-                {"id": row["_id"], "question": row[field]["question"],
+                {"id": row["_id"], "visitor_id": visitor_label(site_id, row["visitor_digest"]),
+                 "question": row[field]["question"],
                  "created_at": row[field]["created_at"], "outcome": row[field].get("outcome")}
                 for row in rows[:20]
             ],

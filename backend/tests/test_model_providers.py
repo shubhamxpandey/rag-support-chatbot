@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from google.genai.errors import ServerError
 
 from app.sites.model_providers import ModelRefusal, WebsiteAssist
 from app.sites.model_settings import ModelChoice, ModelSettings, default_settings
@@ -78,4 +79,18 @@ class ModelProviderTests(unittest.IsolatedAsyncioTestCase):
             gemini.side_effect = ModelRefusal
             with self.assertRaises(ModelRefusal):
                 await WebsiteAssist(default_settings()).answer("Returns?", self.sources)
+            fallback.assert_not_awaited()
+
+    async def test_transient_gemini_server_error_retries_before_fallback(self):
+        with patch("app.sites.model_providers.gemini_generation", new_callable=AsyncMock) as gemini, patch(
+            "app.sites.model_providers.http_generation", new_callable=AsyncMock,
+        ) as fallback:
+            gemini.side_effect = [
+                ServerError(503, {"error": {"status": "UNAVAILABLE", "message": "Temporary overload"}}),
+                json.dumps(self.response),
+            ]
+            assist = WebsiteAssist(default_settings())
+            self.assertEqual((await assist.answer("Returns?", self.sources)).source_ids, [1])
+            self.assertEqual(gemini.await_count, 2)
+            self.assertEqual(assist.last_model["provider"], "gemini")
             fallback.assert_not_awaited()

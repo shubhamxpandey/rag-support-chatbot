@@ -1,25 +1,52 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { CodeOutlined, FileTextOutlined, MessageOutlined, RobotOutlined, SettingOutlined } from '@ant-design/icons'
+import { ArrowRightOutlined, CodeOutlined, DashboardOutlined, FileTextOutlined, GlobalOutlined, LogoutOutlined, MessageOutlined, RobotOutlined, SafetyCertificateOutlined, SettingOutlined, TeamOutlined } from '@ant-design/icons'
 import { usePolling } from '../support/usePolling'
 import { accountApi, websiteApi, websitesApi } from './api'
 import ChatExample from './ChatExample'
 import ConversationReview from './ConversationReview'
+import DocumentManager from './DocumentManager'
+import UrlValidation from './UrlValidation'
+import Visitors from './Visitors'
 import FaqManager from './FaqManager'
 import WidgetSettings from './WidgetSettings'
+import WebsiteDirectory, { IndexingStatus } from './WebsiteDirectory'
 import './sites.css'
+import './workspace.css'
 
 const sections = [
-  { label: 'Install', Icon: CodeOutlined },
-  { label: 'Knowledge', Icon: FileTextOutlined },
-  { label: 'Widget settings', Icon: SettingOutlined },
-  { label: 'Conversations', Icon: MessageOutlined },
+  { id: 'overview', label: 'Overview', Icon: DashboardOutlined },
+  { id: 'conversations', label: 'Conversations', Icon: MessageOutlined },
+  { id: 'visitors', label: 'Visitors', Icon: TeamOutlined },
+  { id: 'knowledge', label: 'Knowledge', Icon: FileTextOutlined },
+  { id: 'widget', label: 'Widget settings', Icon: SettingOutlined },
+  { id: 'install', label: 'Install', Icon: CodeOutlined },
 ]
+
+function readWorkspaceRoute() {
+  const params = new URLSearchParams(window.location.search)
+  return {
+    directory: params.get('view') === 'websites',
+    siteId: params.get('site'),
+    section: sections.find(({ id }) => id === params.get('section'))?.id ?? 'overview',
+  }
+}
+
+function workspaceUrl(siteId, section) {
+  const params = new URLSearchParams()
+  if (siteId) {
+    params.set('site', siteId)
+    if (section !== 'overview') params.set('section', section)
+  } else {
+    params.set('view', 'websites')
+  }
+  return `/?${params}`
+}
 
 function Brand() {
   return (
     <a className="site-brand" href="/">
       <span className="site-brand-icon" aria-hidden="true"><RobotOutlined /></span>
-      Website Assistant
+      AskDex
     </a>
   )
 }
@@ -29,7 +56,6 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true)
   const [sessionError, setSessionError] = useState('')
   const [signingIn, setSigningIn] = useState(() => new URLSearchParams(window.location.search).has('signin'))
-  const [siteId, setSiteId] = useState(null)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -47,18 +73,15 @@ export default function Dashboard() {
     try {
       await accountApi.signOut()
       setAccount(null)
-      setSiteId(null)
       setSigningIn(true)
+      window.history.replaceState(null, '', '/?signin=1')
       setSessionError('')
     } catch (error) {
       setSessionError(error.message)
     }
   }
 
-  if (account && siteId) {
-    return <SitePanel key={siteId} siteId={siteId} canAdminister={['admin', 'super_admin'].includes(account.role)} onBack={() => setSiteId(null)} />
-  }
-  if (account) return <WebsiteList account={account} onOpen={setSiteId} onSignOut={signOut} sessionError={sessionError} />
+  if (account) return <Workspace key={account.id} account={account} onSignOut={signOut} sessionError={sessionError} />
 
   return (
     <main className="site-dashboard site-onboarding">
@@ -74,7 +97,7 @@ export default function Dashboard() {
           <p>Answer visitor questions using your pages and FAQs. Add a chat widget to your site with one snippet.</p>
           <ChatExample />
         </section>
-        {loading ? <div className="site-access" role="status">Opening Website Assistant…</div> : (
+        {loading ? <div className="site-access" role="status">Opening AskDex…</div> : (
           <AccountForm key={String(signingIn)} signingIn={signingIn} onAccess={setAccount} sessionError={sessionError} />
         )}
       </div>
@@ -157,91 +180,102 @@ function AccountForm({ signingIn, onAccess, sessionError }) {
   )
 }
 
-function WebsiteList({ account, onOpen, onSignOut, sessionError }) {
-  const [sites, setSites] = useState([])
-  const [claiming, setClaiming] = useState(false)
-  const [busy, setBusy] = useState(false)
+function Workspace({ account, onSignOut, sessionError }) {
+  const [sites, setSites] = useState(null)
   const [error, setError] = useState('')
+  const [route, setRoute] = useState(readWorkspaceRoute)
+  const [conversationId, setConversationId] = useState(null)
+  const selectionKey = `website-assistant:last-site:${account.id}`
+  const requestedSite = sites?.find(({ id }) => String(id) === route.siteId)
+  const unavailable = Boolean(sites && route.siteId && !requestedSite)
+  const activeSite = route.directory ? null : requestedSite
 
   useEffect(() => {
     const controller = new AbortController()
-    websitesApi.list(controller.signal).then((result) => {
-      if (!controller.signal.aborted) setSites(result.sites)
+    function syncRoute() {
+      setRoute(readWorkspaceRoute())
+      setConversationId(null)
+    }
+    window.addEventListener('popstate', syncRoute)
+    websitesApi.list(controller.signal).then(({ sites: owned }) => {
+      if (controller.signal.aborted) return
+      const current = readWorkspaceRoute()
+      if (!current.directory && !current.siteId && owned.length) {
+        let lastSiteId
+        try { lastSiteId = localStorage.getItem(selectionKey) } catch { /* Browser storage is optional. */ }
+        const lastSite = owned.find(({ id }) => String(id) === lastSiteId) ?? owned[0]
+        window.history.replaceState(null, '', workspaceUrl(lastSite.id, current.section))
+        syncRoute()
+      }
+      setSites(owned)
     }).catch((failure) => {
       if (!controller.signal.aborted) setError(failure.message)
     })
-    return () => controller.abort()
-  }, [])
-
-  async function submit(event) {
-    event.preventDefault()
-    const fields = new FormData(event.currentTarget)
-    setBusy(true)
-    setError('')
-    try {
-      const site = claiming
-        ? await websitesApi.claim(String(fields.get('key')).trim())
-        : await websitesApi.create({ name: fields.get('name'), url: fields.get('url') })
-      onOpen(site.id)
-    } catch (failure) {
-      setError(failure.message)
-    } finally {
-      setBusy(false)
+    return () => {
+      controller.abort()
+      window.removeEventListener('popstate', syncRoute)
     }
+  }, [selectionKey])
+
+  useEffect(() => {
+    if (!activeSite) return
+    try { localStorage.setItem(selectionKey, String(activeSite.id)) } catch { /* Browser storage is optional. */ }
+  }, [activeSite, selectionKey])
+
+  function navigate(siteId, section = 'overview', thread = null) {
+    const url = workspaceUrl(siteId, section)
+    if (`${window.location.pathname}${window.location.search}` !== url) window.history.pushState(null, '', url)
+    setRoute(readWorkspaceRoute())
+    setConversationId(thread)
   }
 
+  function create(site) {
+    setSites((current) => [...current, site])
+    navigate(site.id, 'install')
+  }
+
+  const canAdminister = ['admin', 'super_admin'].includes(account.role)
+
   return (
-    <main className="site-dashboard site-onboarding">
-      <header className="site-dashboard-header">
+    <main className="site-dashboard site-workspace user-workspace">
+      <aside className="site-workspace-sidebar workspace-sidebar">
         <Brand />
-        <div className="site-actions">
-          {['admin', 'super_admin'].includes(account.role) && <a className="site-button-secondary site-dashboard-link" href="/admin">Admin dashboard</a>}
-          <button type="button" className="site-button-secondary" onClick={onSignOut}>Sign out</button>
-        </div>
-      </header>
-      <div className="site-website-list">
-        <header className="site-title">
-          <h1>Your websites</h1>
-          <p>{account.email}</p>
-        </header>
-        {sites.length > 0 && (
-          <ul className="site-review-list">
-            {sites.map((site) => (
-              <li key={site.id}>
-                <button type="button" className="site-button-secondary" onClick={() => onOpen(site.id)}>
-                  <strong>{site.name}</strong>
-                  <span>{site.origin}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
+        {sites?.length > 0 && (
+          <label className="workspace-switcher">
+            <span>Active website</span>
+            <select aria-label="Select website" value={activeSite?.id ?? ''} onChange={(event) => navigate(event.target.value, activeSite ? route.section : undefined)}>
+              {!activeSite && <option value="" disabled>Choose a website</option>}
+              {sites.map((site) => <option value={site.id} key={site.id}>{site.name}</option>)}
+            </select>
+          </label>
         )}
-        <section className="site-card">
-          <h2>{claiming ? 'Link an imported pilot website' : 'Add your website'}</h2>
-          <form key={String(claiming)} className="site-fields" onSubmit={submit}>
-            {claiming ? (
-              <>
-                <label htmlFor="legacy-key">Previous dashboard key</label>
-                <input id="legacy-key" name="key" type="password" required maxLength={160} />
-              </>
-            ) : (
-              <>
-                <label htmlFor="site-name">Website name</label>
-                <input id="site-name" name="name" maxLength={80} placeholder="Acme Store" required />
-                <label htmlFor="site-url">Website URL</label>
-                <input id="site-url" name="url" type="url" maxLength={2048} placeholder="https://www.example.com" required />
-              </>
-            )}
-            <button type="submit" className="site-button" disabled={busy}>
-              {busy ? 'Opening…' : claiming ? 'Link website' : 'Create website'}
+        <nav className="site-dashboard-sections" aria-label="Website workspace">
+          {activeSite && sections.map(({ id, label, Icon }) => (
+            <button key={id} type="button" aria-current={route.section === id ? 'page' : undefined}
+              onClick={() => navigate(activeSite.id, id)}>
+              <Icon aria-hidden="true" /> {label}
             </button>
-          </form>
-          <button type="button" className="site-button-secondary site-import-toggle" disabled={busy}
-            onClick={() => { setClaiming(!claiming); setError('') }}>
-            {claiming ? 'Add a new website' : 'Link an imported website'}
+          ))}
+          <button type="button" aria-current={sites && !activeSite ? 'page' : undefined} onClick={() => navigate(null)}>
+            <GlobalOutlined aria-hidden="true" /> Your websites
           </button>
-          {(error || sessionError) && <p role="alert" className="site-error">{error || sessionError}</p>}
-        </section>
+        </nav>
+        <div className="workspace-account">
+          <span className="workspace-avatar" aria-hidden="true">{account.email[0].toUpperCase()}</span>
+          <span className="workspace-email" title={account.email}>{account.email}</span>
+          {canAdminister && <a href="/admin"><SafetyCertificateOutlined aria-hidden="true" /> Admin dashboard</a>}
+          <button type="button" onClick={onSignOut}><LogoutOutlined aria-hidden="true" /> Sign out</button>
+        </div>
+      </aside>
+      <div className="workspace-main">
+        {(error || sessionError) && <p className="site-error workspace-notice" role="alert">{error || sessionError}</p>}
+        {!sites && !error && <p className="workspace-notice" role="status">Loading websites…</p>}
+        {sites && (activeSite
+          ? <SitePanel key={activeSite.id} siteId={activeSite.id} section={route.section}
+              conversationId={conversationId} onNavigate={(section, thread) => navigate(activeSite.id, section, thread)} />
+          : <WebsiteDirectory sites={sites} onOpen={navigate} onCreate={create} unavailable={unavailable}
+              onDelete={(id) => setSites((current) => current.filter((site) => site.id !== id))}
+              onRestore={(restored) => setSites((current) => [...current.filter((site) => site.id !== restored.id), restored])} />)}
       </div>
     </main>
   )
@@ -271,10 +305,9 @@ function CopyValue({ id, label, value, multiline }) {
   )
 }
 
-function SitePanel({ siteId, canAdminister, onBack }) {
+function SitePanel({ siteId, section, conversationId, onNavigate }) {
   const api = useMemo(() => websiteApi(siteId), [siteId])
   const [site, setSite] = useState(null)
-  const [section, setSection] = useState('Install')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -304,81 +337,115 @@ function SitePanel({ siteId, canAdminister, onBack }) {
     }
   }
 
-  if (!site) {
-    return (
-      <main className="site-dashboard site-onboarding">
-        <header className="site-dashboard-header"><Brand /></header>
-        <p role="status">{error || 'Loading website…'}</p>
-        <button type="button" className="site-button-secondary" onClick={onBack}>Your websites</button>
-      </main>
-    )
-  }
+  if (!site) return <p className={`workspace-notice${error ? ' site-error' : ''}`} role={error ? 'alert' : 'status'}>{error || 'Loading website…'}</p>
 
   const snippet = `<script async src="${site.script_url}" data-site-key="${site.public_key}"></script>`
   const statusText = {
     idle: 'Waiting for the first crawl',
     running: 'Crawling and indexing website pages…',
-    ready: 'Chatbot ready to answer questions',
+    ready: 'Website indexing complete',
     error: 'The latest crawl needs attention',
   }
 
   return (
-    <main className="site-dashboard site-workspace">
-      <aside className="site-workspace-sidebar">
-        <Brand />
-        <nav className="site-dashboard-sections" aria-label="Website settings">
-          {sections.map(({ label, Icon }) => (
-            <button key={label} type="button" aria-pressed={section === label} onClick={() => setSection(label)}>
-              <Icon aria-hidden="true" />
-              {label}
-            </button>
-          ))}
-        </nav>
-        {canAdminister && <a className="site-button-secondary site-dashboard-link" href="/admin">Admin dashboard</a>}
-        <button type="button" className="site-button-secondary site-lock" onClick={onBack}>Your websites</button>
-      </aside>
-      <div className="site-overview">
-        <header className="site-title">
+    <div className="workspace-content">
+      <header className="workspace-page-header">
+        <div>
           <h1>{site.name}</h1>
           <a href={site.origin} target="_blank" rel="noreferrer">{site.origin}</a>
-        </header>
-        {section === 'Install' && (
+        </div>
+        <IndexingStatus status={site.status} />
+      </header>
+      {section === 'overview' && <SiteOverview site={site} onNavigate={onNavigate} />}
+      {section === 'install' && (
+        <section className="site-card">
+          <h2>Install the chatbot</h2>
+          <p>Paste this snippet into your homepage before the closing body tag. Add it to your shared layout to show the chatbot on other pages.</p>
+          <CopyValue id="public-widget-key" label="Public widget key" value={site.public_key} />
+          <CopyValue id="site-snippet" label="Website embed code" value={snippet} multiline />
+          <div className="site-install-actions">
+            <UrlValidation url={site.origin} />
+            <button type="button" className="site-button" onClick={() => onNavigate('knowledge')}>Open indexing</button>
+          </div>
+        </section>
+      )}
+      {section === 'widget' && <WidgetSettings api={api} siteName={site.name}
+        initialSettings={site.widget} onSave={(widget) => setSite((current) => ({ ...current, widget }))} />}
+      {section === 'conversations' && <ConversationReview key={conversationId ?? 'all'} api={api} initialConversation={conversationId} />}
+      {section === 'visitors' && <Visitors api={api} onConversation={(id) => onNavigate('conversations', id)} />}
+      {section === 'knowledge' && (
+        <>
           <section className="site-card">
-            <h2>Install the chatbot</h2>
-            <p>Paste this snippet into your homepage before the closing body tag. Add it to your shared layout to show the chatbot on other pages.</p>
-            <CopyValue id="public-widget-key" label="Public widget key" value={site.public_key} />
-            <CopyValue id="site-snippet" label="Website embed code" value={snippet} multiline />
+            <h2>Website knowledge</h2>
+            <p role="status">
+              {statusText[site.status]}
+              {site.page_count > 0 && ` · ${site.page_count} ${site.page_count === 1 ? 'page' : 'pages'} indexed`}
+            </p>
+            {site.indexed_at && <p>Last indexed {new Date(site.indexed_at * 1000).toLocaleString()}.</p>}
+            {(site.error || error) && <p className="site-error" role="alert">{error || site.error}</p>}
+            <button className="site-button" type="button" onClick={crawl} disabled={busy || site.status === 'running'}>
+              {site.status === 'running' ? 'Indexing…' : site.page_count ? 'Re-index website' : 'Verify and index website'}
+            </button>
+            <div className="site-indexed-pages">
+              <h3>Indexed pages</h3>
+              {site.pages.length ? (
+                <table className="site-data-table">
+                  <thead><tr><th scope="col">Page</th><th scope="col">Passages</th></tr></thead>
+                  <tbody>
+                    {site.pages.map((page) => (
+                      <tr key={page.url}>
+                        <td><a href={page.url} target="_blank" rel="noreferrer">{page.title}</a><small>{page.url}</small></td>
+                        <td>{page.chunks}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : <p className="site-empty">No website pages indexed yet.</p>}
+            </div>
           </section>
-        )}
-        {section === 'Widget settings' && <WidgetSettings api={api} siteName={site.name}
-          initialSettings={site.widget} onSave={(widget) => setSite((current) => ({ ...current, widget }))} />}
-        {section === 'Conversations' && <ConversationReview api={api} />}
-        {section === 'Knowledge' && (
-          <>
-            <section className="site-card">
-              <h2>Website knowledge</h2>
-              <p role="status">
-                {statusText[site.status]}
-                {site.page_count > 0 && ` · ${site.page_count} ${site.page_count === 1 ? 'page' : 'pages'} indexed`}
-              </p>
-              {site.indexed_at && <p>Last indexed {new Date(site.indexed_at * 1000).toLocaleString()}.</p>}
-              {(site.error || error) && <p className="site-error" role="alert">{error || site.error}</p>}
-              <button className="site-button" type="button" onClick={crawl} disabled={busy || site.status === 'running'}>
-                {site.status === 'running' ? 'Indexing…' : site.page_count ? 'Re-index website' : 'Verify and index website'}
-              </button>
-              {site.pages?.length > 0 && (
-                <details className="site-indexed-pages">
-                  <summary>Indexed pages</summary>
-                  <ul>
-                    {site.pages.map((page) => <li key={page.url}><a href={page.url} target="_blank" rel="noreferrer">{page.title}</a></li>)}
-                  </ul>
-                </details>
-              )}
-            </section>
-            <FaqManager api={api} />
-          </>
-        )}
+          <DocumentManager api={api} />
+          <FaqManager api={api} />
+        </>
+      )}
+    </div>
+  )
+}
+
+
+function SiteOverview({ site, onNavigate }) {
+  const ready = site.page_count > 0
+
+  return (
+    <>
+      <section className="workspace-overview-feature">
+        <CodeOutlined aria-hidden="true" />
+        <div>
+          <h2>{ready ? 'Manage your website assistant' : 'Set up your website assistant'}</h2>
+          <p>{ready
+            ? 'Review what visitors ask and keep your answers up to date.'
+            : 'Install the widget, then verify and index your website to give the assistant a source for answers.'}</p>
+        </div>
+        <button type="button" className="site-button" onClick={() => onNavigate(ready ? 'conversations' : 'install')}>
+          {ready ? 'Review conversations' : 'Install widget'} <ArrowRightOutlined aria-hidden="true" />
+        </button>
+      </section>
+      <div className="workspace-overview-grid">
+        <button type="button" className="workspace-overview-tile" onClick={() => onNavigate('knowledge')}>
+          <span className="workspace-tile-icon"><FileTextOutlined aria-hidden="true" /></span>
+          <strong>{site.page_count} indexed {site.page_count === 1 ? 'page' : 'pages'}</strong>
+          <span>Website pages, FAQs and PDFs</span>
+        </button>
+        <button type="button" className="workspace-overview-tile" onClick={() => onNavigate('visitors')}>
+          <span className="workspace-tile-icon"><TeamOutlined aria-hidden="true" /></span>
+          <strong>Visitor activity</strong>
+          <span>Recent visits and saved chats</span>
+        </button>
+        <button type="button" className="workspace-overview-tile" onClick={() => onNavigate('widget')}>
+          <span className="workspace-tile-icon"><SettingOutlined aria-hidden="true" /></span>
+          <strong>Widget settings</strong>
+          <span>Branding, suggested questions and preview</span>
+        </button>
       </div>
-    </main>
+    </>
   )
 }
