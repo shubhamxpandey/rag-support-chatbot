@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
+import { usePolling } from '../support/usePolling'
 import { ChatTranscript } from './ChatPanel'
 
 function ReviewThread({ api, id }) {
@@ -6,19 +7,32 @@ function ReviewThread({ api, id }) {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
-  useEffect(() => {
-    const controller = new AbortController()
-    api.adminThread(id, null, controller.signal)
-      .then((result) => { if (!controller.signal.aborted) setPage(result) })
-      .catch((failure) => { if (!controller.signal.aborted) setError(failure.message) })
-    return () => controller.abort()
-  }, [id, api])
+  usePolling(useCallback(async (signal, cancelled) => {
+    try {
+      const result = await api.adminThread(id, null, signal)
+      if (!cancelled.aborted) {
+        setError('')
+        setPage((current) => {
+          if (!current || !result.turns.length) return result
+          const first = result.turns[0].id
+          const earlier = current.turns.filter((turn) => turn.id < first)
+          return {
+            ...result,
+            turns: [...earlier, ...result.turns],
+            has_more: earlier.length ? current.has_more : result.has_more,
+          }
+        })
+      }
+    } catch (failure) {
+      if (!cancelled.aborted) setError(failure.message)
+    }
+  }, [id, api]))
 
   async function loadOlder() {
     setLoading(true)
     try {
       const earlier = await api.adminThread(id, page.turns[0].id)
-      setPage({ ...earlier, turns: [...earlier.turns, ...page.turns] })
+      setPage((current) => ({ ...current, has_more: earlier.has_more, turns: [...earlier.turns, ...current.turns] }))
     } catch (failure) {
       setError(failure.message)
     } finally {
@@ -30,28 +44,35 @@ function ReviewThread({ api, id }) {
     <section className="site-review-thread" aria-label="Saved transcript">
       {error && <p className="site-error" role="alert">{error}</p>}
       {page && (
-        <ChatTranscript turns={page.turns}>
+        <>
+          <h3>Visitor {page.visitor_id}</h3>
+          <ChatTranscript turns={page.turns}>
           {page.has_more && <button type="button" className="site-chat-action" onClick={loadOlder} disabled={loading}>Load older messages</button>}
-        </ChatTranscript>
+          </ChatTranscript>
+        </>
       )}
     </section>
   )
 }
 
-export default function ConversationReview({ api }) {
+export default function ConversationReview({ api, initialConversation }) {
   const [unanswered, setUnanswered] = useState(false)
   const [offset, setOffset] = useState(0)
-  const [selected, setSelected] = useState(null)
+  const [selected, setSelected] = useState(initialConversation)
   const [page, setPage] = useState(null)
   const [error, setError] = useState('')
 
-  useEffect(() => {
-    const controller = new AbortController()
-    api.conversations(unanswered, offset, controller.signal)
-      .then((result) => { if (!controller.signal.aborted) setPage(result) })
-      .catch((failure) => { if (!controller.signal.aborted) setError(failure.message) })
-    return () => controller.abort()
-  }, [api, unanswered, offset])
+  const refresh = usePolling(useCallback(async (signal, cancelled) => {
+    try {
+      const result = await api.conversations(unanswered, offset, signal)
+      if (!cancelled.aborted) {
+        setPage(result)
+        setError('')
+      }
+    } catch (failure) {
+      if (!cancelled.aborted) setError(failure.message)
+    }
+  }, [api, unanswered, offset]))
 
   function changePage(nextOffset) {
     setPage(null)
@@ -62,7 +83,10 @@ export default function ConversationReview({ api }) {
 
   return (
     <section className="site-card">
-      <h2>Conversations</h2>
+      <div className="site-card-heading">
+        <h2>Conversations</h2>
+        <button type="button" className="site-button-secondary" onClick={refresh}>Refresh</button>
+      </div>
       <label className="site-actions">
         <input type="checkbox" checked={unanswered} onChange={(event) => {
           changePage(0)
@@ -71,7 +95,8 @@ export default function ConversationReview({ api }) {
         Only conversations with unanswered questions
       </label>
       {error && <p className="site-error" role="alert">{error}</p>}
-      {page?.conversations.length === 0 && <p>No conversations to review.</p>}
+      {!page && !error && <p role="status">Loading conversations…</p>}
+      {page?.conversations.length === 0 && <p className="site-empty">No conversations to review.</p>}
       <div className="site-review-grid">
         <div>
           {page?.conversations.length > 0 && (
@@ -80,8 +105,10 @@ export default function ConversationReview({ api }) {
                 <li key={item.id}>
                   <button type="button" className="site-button-secondary" aria-pressed={selected === item.id}
                     onClick={() => setSelected(item.id)}>
+                    <strong>Visitor {item.visitor_id}</strong>
                     <span>{item.question}</span>
-                    {item.outcome === 'unanswered' && <small>Unanswered</small>}
+                    <small>{new Date(item.created_at * 1000).toLocaleString()}
+                      {item.outcome === 'unanswered' && ' · Unanswered'}</small>
                   </button>
                 </li>
               ))}
@@ -94,7 +121,9 @@ export default function ConversationReview({ api }) {
             </div>
           )}
         </div>
-        {selected && <ReviewThread key={selected} api={api} id={selected} />}
+        {selected
+          ? <ReviewThread key={selected} api={api} id={selected} />
+          : page?.conversations.length > 0 && <p className="site-empty">Choose a conversation to read its transcript.</p>}
       </div>
     </section>
   )

@@ -240,7 +240,7 @@ export default function AdminDashboard() {
       <aside className="site-workspace-sidebar admin-rail">
         <a className="site-brand" href="/admin">
           <span className="site-brand-icon" aria-hidden="true"><SettingOutlined /></span>
-          Website Assistant
+          AskDex
         </a>
         <nav className="site-dashboard-sections" aria-label="Admin sections">
           {available.map(({ id, label, icon: NavigationIcon }) => (

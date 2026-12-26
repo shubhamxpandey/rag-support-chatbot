@@ -44,18 +44,18 @@ class DocumentStore:
     def __init__(self, database):
         self.database = database
 
-    def reserve(self, site_id, visitor, title, profile):
+    def reserve(self, site_id, title, profile):
         hour = int(time()) // 3600
         with self.database.connection() as connection:
             connection.execute("SELECT id FROM indexed_sites WHERE id = %s FOR UPDATE", (site_id,))
             connection.execute("""
-                DELETE FROM visitor_documents WHERE site_id = %s
+                DELETE FROM site_documents WHERE site_id = %s
                 AND indexed_at IS NULL AND created_at < now() - interval '5 minutes'
             """, (site_id,))
             count = connection.execute("""
-                SELECT count(*) AS total FROM visitor_documents WHERE site_id = %s AND visitor_digest = %s
-            """, (site_id, visitor)).fetchone()
-            if count["total"] >= 5:
+                SELECT count(*) AS total FROM site_documents WHERE site_id = %s
+            """, (site_id,)).fetchone()
+            if count["total"] >= 20:
                 return "full", None
             allowed = connection.execute("""
                 UPDATE indexed_sites SET upload_count = CASE WHEN upload_hour = %s THEN upload_count + 1 ELSE 1 END,
@@ -65,33 +65,33 @@ class DocumentStore:
             if not allowed:
                 return "limited", None
             row = connection.execute("""
-                INSERT INTO visitor_documents (site_id, visitor_digest, title, embedding_profile)
-                VALUES (%s, %s, %s, %s) RETURNING id
-            """, (site_id, visitor, title, profile)).fetchone()
+                INSERT INTO site_documents (site_id, title, embedding_profile)
+                VALUES (%s, %s, %s) RETURNING id
+            """, (site_id, title, profile)).fetchone()
             return "reserved", row["id"]
 
     def finish(self, document_id, chunks):
         with self.database.connection() as connection:
             document = connection.execute("""
-                UPDATE visitor_documents SET indexed_at = now() WHERE id = %s RETURNING id, title
+                UPDATE site_documents SET indexed_at = now() WHERE id = %s RETURNING id, title, indexed_at
             """, (document_id,)).fetchone()
             if document is None:
                 return None
             connection.cursor().executemany("""
-                INSERT INTO visitor_document_chunks (document_id, page, excerpt, embedding)
+                INSERT INTO site_document_chunks (document_id, page, excerpt, embedding)
                 VALUES (%s, %s, %s, %s::public.vector)
             """, [(document_id, page, excerpt, json.dumps(vector)) for page, excerpt, vector in chunks])
             return document
 
-    def list(self, site_id, visitor, profile):
+    def list(self, site_id, profile):
         with self.database.connection() as connection:
             return connection.execute("""
-                SELECT id, title, embedding_profile = %s AS ready FROM visitor_documents
-                WHERE site_id = %s AND visitor_digest = %s AND indexed_at IS NOT NULL ORDER BY id
-            """, (profile, site_id, visitor)).fetchall()
+                SELECT id, title, indexed_at, embedding_profile = %s AS ready FROM site_documents
+                WHERE site_id = %s AND indexed_at IS NOT NULL ORDER BY id
+            """, (profile, site_id)).fetchall()
 
-    def remove(self, site_id, visitor, document_id):
+    def remove(self, site_id, document_id):
         with self.database.connection() as connection:
             return bool(connection.execute("""
-                DELETE FROM visitor_documents WHERE site_id = %s AND visitor_digest = %s AND id = %s
-            """, (site_id, visitor, document_id)).rowcount)
+                DELETE FROM site_documents WHERE site_id = %s AND id = %s
+            """, (site_id, document_id)).rowcount)

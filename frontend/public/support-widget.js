@@ -19,15 +19,21 @@
     colorScheme: 'normal',
     zIndex: '2147483000',
   })
+  // Smooth-scroll themes can disable pointer events on every embedded iframe.
+  frame.style.setProperty('pointer-events', 'auto', 'important')
 
   window.addEventListener('message', (event) => {
     if (event.origin !== widgetUrl.origin || event.source !== frame.contentWindow) return
     if (event.data?.type === 'site-chat:ready') {
-      frame.contentWindow.postMessage({ type: 'site-chat:host' }, widgetUrl.origin)
+      frame.contentWindow.postMessage({ type: 'site-chat:host', path: window.location.pathname }, widgetUrl.origin)
+    }
+    if (event.data?.type === 'site-chat:unavailable') {
+      frame.style.width = '0'
+      frame.style.height = '0'
     }
     if (event.data?.type === 'site-chat:resize' && typeof event.data.open === 'boolean') {
-      frame.style.width = event.data.open ? 'min(450px, calc(100vw - 24px))' : '80px'
-      frame.style.height = event.data.open ? 'min(730px, calc(100dvh - 24px))' : '80px'
+      frame.style.width = event.data.open ? 'min(440px, calc(100vw - 24px))' : '80px'
+      frame.style.height = event.data.open ? 'min(603px, calc(100dvh - 24px))' : '80px'
     }
   })
 

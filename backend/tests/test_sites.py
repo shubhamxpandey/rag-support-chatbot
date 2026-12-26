@@ -4,12 +4,14 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from base64 import b64encode
 from contextlib import ExitStack, closing
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 from cryptography.fernet import Fernet
+from PIL import Image
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from fastapi.testclient import TestClient
@@ -232,7 +234,7 @@ class SiteFlowTests(unittest.TestCase):
                 "email": "otp@example.com", "password": "a-test-password-long",
             }).status_code, 200)
 
-    def test_visitor_pdf_is_retrievable_only_in_its_own_chat(self):
+    def test_knowledge_pdf_requires_ownership_and_is_retrievable_on_its_site(self):
         writer = PdfWriter()
         page = writer.add_blank_page(width=360, height=360)
         page[NameObject("/Resources")] = DictionaryObject({
@@ -244,7 +246,7 @@ class SiteFlowTests(unittest.TestCase):
             }),
         })
         content = DecodedStreamObject()
-        content.set_data(b"BT /F1 12 Tf 15 300 Td (Private refund code is 4455.) Tj ET")
+        content.set_data(b"BT /F1 12 Tf 15 300 Td (The published refund code is 4455.) Tj ET")
         page[NameObject("/Contents")] = writer._add_object(content)
         pdf = io.BytesIO()
         writer.write(pdf)
@@ -253,22 +255,138 @@ class SiteFlowTests(unittest.TestCase):
             public = f"/sites/public/{info['site']['public_key']}"
             origin = {"X-Embed-Origin": info["site"]["origin"]}
             visitor = {**origin, **self.auth(str(uuid4()))}
-            other = {**origin, **self.auth(str(uuid4()))}
-            uploaded = client.post(f"{public}/documents", headers=visitor,
-                                   files={"file": ("private.pdf", pdf.getvalue(), "application/pdf")})
+            other_site = self.create_site(client, "other-pdf.example.com")
+            route = f"{info['admin']}/documents"
+            files = {"file": ("refund-policy.pdf", pdf.getvalue(), "application/pdf")}
+            self.assertEqual(client.post(f"{public}/documents", headers=visitor, files=files).status_code, 404)
+            self.assertEqual(client.post(route, headers=visitor, files=files).status_code, 401)
+            self.assertEqual(client.post(route, headers=other_site["owner"], files=files).status_code, 404)
+            uploaded = client.post(route, headers=info["owner"], files=files)
             self.assertEqual(uploaded.status_code, 201, uploaded.text)
             document = uploaded.json()
-            self.assertEqual(client.get(f"{public}/documents", headers=other).json()["documents"], [])
-            self.assertEqual(client.delete(f"{public}/documents/{document['id']}", headers=other).status_code, 404)
             request = {"client_id": str(uuid4()), "message": "What is the refund code?"}
             reply = client.post(f"{public}/messages", headers=visitor, json=request)
             self.assertEqual(reply.status_code, 200, reply.text)
             self.assertIn("4455", reply.json()["reply"])
-            self.assertEqual(reply.json()["sources"], [{"title": "private.pdf · p. 1", "url": None}])
-            self.assertEqual(client.post(f"{public}/messages", headers=other, json=request).status_code, 409)
-            self.assertEqual(client.get(f"{info['admin']}/conversations", headers=info["owner"]).json()["conversations"], [])
-            self.assertEqual(client.delete(f"{public}/documents/{document['id']}", headers=visitor).status_code, 204)
-            self.assertEqual(client.get(f"{public}/documents", headers=visitor).json()["documents"], [])
+            self.assertEqual(reply.json()["sources"], [{"title": "refund-policy.pdf · p. 1", "url": None}])
+            self.assertEqual(client.get(f"{other_site['admin']}/documents", headers=other_site["owner"]).json()["documents"], [])
+            self.assertEqual(client.delete(f"{route}/{document['id']}", headers=other_site["owner"]).status_code, 404)
+            conversations = client.get(f"{info['admin']}/conversations", headers=info["owner"]).json()["conversations"]
+            self.assertEqual(conversations[0]["question"], request["message"])
+            self.assertEqual(client.delete(f"{route}/{document['id']}", headers=info["owner"]).status_code, 204)
+            self.assertEqual(client.get(route, headers=info["owner"]).json()["documents"], [])
+
+    def test_legacy_private_thread_stays_private_while_new_chat_is_reviewable(self):
+        with TestClient(app) as client:
+            info = self.create_site(client, "privacy.example.com")
+            site_id = info["site"]["id"]
+            client.post(f"{info['admin']}/faqs", headers=info["owner"],
+                        json={"question": "Refund policy?", "answer": "Within 30 days."})
+            token = uuid4()
+            digest = hashlib.sha256(token.bytes).hexdigest()
+            chats = app.state.chat_store
+            _, (old_turn, attempt, _) = chats.start_turn(site_id, digest, str(uuid4()), "Old private question")
+            chats.finish_turn(old_turn, attempt, {"reply": "Private", "sources": []})
+            conversation = chats.conversation_collection.find_one_and_update(
+                {"site_id": site_id, "visitor_digest": digest},
+                {"$set": {"private_documents": True}},
+            )
+            public = f"/sites/public/{info['site']['public_key']}"
+            embed = {"X-Embed-Origin": info["site"]["origin"], **self.auth(str(token))}
+            self.assertEqual(client.post(f"{public}/visit", headers=embed, json={"path": "/services"}).status_code, 204)
+            self.assertEqual(client.get(f"{public}/conversation", headers=embed).json()["turns"], [])
+            result = client.post(f"{public}/messages", headers=embed,
+                                 json={"client_id": str(uuid4()), "message": "Refund policy?"})
+            self.assertEqual(result.status_code, 200, result.text)
+            summary = client.get(f"{info['admin']}/conversations", headers=info["owner"]).json()["conversations"]
+            visitors = client.get(f"{info['admin']}/visitors", headers=info["owner"]).json()["visitors"]
+            self.assertEqual([row["question"] for row in summary], ["Refund policy?"])
+            self.assertEqual(visitors[0]["last_page"], "/services")
+            self.assertEqual(visitors[0]["visitor_id"], summary[0]["visitor_id"])
+            self.assertEqual(visitors[0]["conversation_id"], summary[0]["id"])
+            self.assertEqual(client.get(f"{info['admin']}/conversations/{conversation['_id']}",
+                                        headers=info["owner"]).status_code, 404)
+            self.assertTrue(chats.thread(site_id, visitor_digest=digest)["turns"])
+
+    def test_validate_url_checks_homepage_reachability(self):
+        with TestClient(app) as client:
+            owner = self.sign_up(client, "validator@example.com")
+            route = "/sites/admin/validate"
+            self.assertEqual(client.post(route, json={"url": "https://example.com"}).status_code, 401)
+            self.assertEqual(client.post(route, headers=owner, json={"url": "http://localhost"}).status_code, 422)
+            with patch("app.sites.routes.WebsiteFetcher") as fetcher:
+                fetcher.return_value.fetch.return_value = Fetched(200, "https://example.com/", "text/html", "")
+                response = client.post(route, headers=owner, json={"url": "https://example.com/services"})
+                self.assertEqual(response.json(), {"origin": "https://example.com"})
+                fetcher.return_value.fetch.assert_called_once_with("https://example.com/")
+
+    def test_soft_delete_disables_access_and_restores_site_data(self):
+        with TestClient(app) as client:
+            info = self.create_site(client, "archive.example.com")
+            owner, admin, site = info["owner"], info["admin"], info["site"]
+            stranger = self.sign_up(client, "stranger@example.com")
+            public = f"/sites/public/{site['public_key']}"
+            visitor = {**self.auth(str(uuid4())), "X-Embed-Origin": site["origin"]}
+            faq = {"question": "Refunds?", "answer": "Within 30 days."}
+            self.assertEqual(client.post(f"{admin}/faqs", headers=owner, json=faq).status_code, 201)
+            message = {"client_id": str(uuid4()), "message": faq["question"]}
+            original = client.post(f"{public}/messages", headers=visitor, json=message)
+            self.assertEqual(original.status_code, 200)
+            store = app.state.site_store
+            job_id = store.start_crawl(site["id"])
+            self.assertIsNotNone(job_id)
+
+            self.assertEqual(client.delete(admin, headers=stranger).status_code, 404)
+            self.assertEqual(client.delete(admin, headers=owner).status_code, 204)
+            archived = client.get("/sites/admin?deleted=true", headers=owner).json()["sites"]
+            self.assertEqual([entry["id"] for entry in archived], [site["id"]])
+            self.assertEqual(client.delete(admin, headers=owner).status_code, 204)
+            self.assertEqual(client.get("/sites/admin?deleted=true", headers=owner).json()["sites"], archived)
+            self.assertEqual(client.get("/sites/admin?deleted=true", headers=stranger).json()["sites"], [])
+            self.assertEqual(client.get("/sites/admin", headers=owner).json()["sites"], [])
+            for route in (admin, f"{admin}/faqs", public, f"{public}/conversation"):
+                self.assertEqual(client.get(route, headers={**visitor, **owner}).status_code, 404)
+            self.assertEqual(client.post(f"{public}/messages", headers=visitor, json=message).status_code, 404)
+            self.assertEqual(store.platform_totals()["websites"], 0)
+            self.assertEqual(client.post(f"{admin}/restore", headers=stranger).status_code, 404)
+
+            restored = client.post(f"{admin}/restore", headers=owner)
+            self.assertEqual(restored.status_code, 200, restored.text)
+            self.assertEqual(restored.json()["public_key"], site["public_key"])
+            self.assertEqual(restored.json()["status"], "idle")
+            store.fail_crawl(site["id"], job_id, "An obsolete crawl ended.")
+            self.assertEqual(client.get(admin, headers=owner).json()["status"], "idle")
+            self.assertEqual(client.get(f"{public}/conversation", headers=visitor).json()["turns"], [original.json()])
+            self.assertEqual(client.post(f"{public}/messages", headers=visitor, json={
+                **message, "client_id": str(uuid4()),
+            }).json()["reply"], faq["answer"])
+
+    def test_widget_branding_validates_and_serves_only_the_site_logo(self):
+        with TestClient(app) as client:
+            info = self.create_site(client, "branded.example.com")
+            other = self.create_site(client, "unbranded.example.com")
+            owner, site = info["owner"], info["site"]
+            widget = f"{info['admin']}/widget"
+            public = f"/sites/public/{site['public_key']}"
+            embed = {"X-Embed-Origin": site["origin"]}
+            image = io.BytesIO()
+            Image.new("RGB", (32, 32), "teal").save(image, format="PNG")
+            logo = "data:image/png;base64," + b64encode(image.getvalue()).decode("ascii")
+            self.assertEqual(client.put(widget, headers=other["owner"], json={"logo": logo}).status_code, 404)
+            self.assertEqual(client.put(widget, headers=owner, json={"logo": "data:image/png;base64,AAAA"}).status_code, 422)
+            self.assertEqual(client.put(widget, headers=owner, json={"logo": "https://example.com/logo.svg"}).status_code, 422)
+            response = client.put(widget, headers=owner, json={"logo": logo, "subtitle": "Moving help"})
+            self.assertEqual(response.status_code, 200, response.text)
+            saved = response.json()["logo"]
+            self.assertTrue(saved.startswith("data:image/png;base64,"))
+            self.assertEqual(client.put(widget, headers=owner, json={"title": "Ask us"}).json()["logo"], saved)
+            self.assertEqual(client.get(public, headers=embed).json()["widget"]["subtitle"], "Moving help")
+            other_site = other["site"]
+            self.assertIsNone(client.get(f"/sites/public/{other_site['public_key']}", headers={
+                "X-Embed-Origin": other_site["origin"],
+            }).json()["widget"]["logo"])
+            self.assertIsNone(client.put(widget, headers=owner, json={"logo": None}).json()["logo"])
+            self.assertIsNone(client.get(public, headers=embed).json()["widget"]["logo"])
 
     def test_migration_preserves_widget_id_and_chat_and_allows_one_time_claim(self):
         visitor = str(uuid4())
@@ -394,6 +512,30 @@ class SiteFlowTests(unittest.TestCase):
             thread = f"{alpha['admin']}/conversations/{queue[0]['id']}"
             self.assertEqual(client.get(thread, headers=owner).json()["turns"], [first, follow_up, unknown])
             self.assertEqual(client.get(thread, headers=beta["owner"]).status_code, 404)
+
+    def test_greeting_skips_ai_providers_and_preserves_the_turn(self):
+        class OfflineAssist(FakeAssist):
+            async def embed(self, texts, task):
+                raise KnowledgeUnavailable("Test provider failure")
+
+        with TestClient(app) as client:
+            info = self.create_site(client, "example.com")
+            public = f"/sites/public/{info['site']['public_key']}"
+            headers = {"X-Embed-Origin": info["site"]["origin"], **self.auth(str(uuid4()))}
+            client.post(
+                f"{info['admin']}/faqs", headers=info["owner"],
+                json={"question": "Refunds?", "answer": "Refunds are available for 14 days."},
+            ).raise_for_status()
+            greeting = {"client_id": str(uuid4()), "message": " Hello! "}
+            with patch.dict(app.dependency_overrides, {support_assist: OfflineAssist}):
+                result = client.post(f"{public}/messages", headers=headers, json=greeting)
+                result.raise_for_status()
+                self.assertEqual(result.json()["status"], "greeting")
+                self.assertEqual(result.json()["sources"], [])
+                retry = client.post(f"{public}/messages", headers=headers, json=greeting)
+                self.assertEqual(retry.json(), result.json())
+                question = {"client_id": str(uuid4()), "message": "Hello, what is the refund policy?"}
+                self.assertEqual(client.post(f"{public}/messages", headers=headers, json=question).status_code, 502)
 
     def test_failed_ai_request_can_retry_the_same_turn(self):
         class UnavailableAssist(FakeAssist):

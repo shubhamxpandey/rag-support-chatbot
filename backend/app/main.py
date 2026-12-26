@@ -31,7 +31,7 @@ async def lifespan(app: FastAPI):
         yield
 
 
-app = FastAPI(lifespan=lifespan, title="Website Assistant API", version="1.0.0")
+app = FastAPI(lifespan=lifespan, title="AskDex API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
