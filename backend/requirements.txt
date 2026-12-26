@@ -8,3 +8,6 @@ psycopg[binary,pool]>=3.2,<4
 pymongo>=4.9,<5
 pwdlib[argon2]>=0.2,<1
 email-validator>=2,<3
+cryptography>=43
+pypdf>=5,<8
+python-multipart>=0.0.20,<1

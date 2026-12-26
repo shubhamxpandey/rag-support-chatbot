@@ -4,16 +4,20 @@ import './index.css'
 
 const Dashboard = lazy(() => import('./sites/Dashboard.jsx'))
 const SiteWidget = lazy(() => import('./sites/SiteWidget.jsx'))
+const AdminDashboard = lazy(() => import('./admin/AdminDashboard.jsx'))
 
 const path = window.location.pathname.replace(/\/$/, '')
-if (path && path !== '/site-widget') window.location.replace('/')
+const views = { '/admin': AdminDashboard, '/site-widget': SiteWidget }
+const View = views[path] ?? Dashboard
+
+if (path && !Object.hasOwn(views, path)) window.location.replace('/')
 
 if (path === '/site-widget') document.documentElement.classList.add('site-widget-page')
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
     <Suspense fallback={null}>
-      {path === '/site-widget' ? <SiteWidget /> : <Dashboard />}
+      <View />
     </Suspense>
   </StrictMode>,
 )

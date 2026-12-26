@@ -1,4 +1,5 @@
 import hashlib
+import io
 import os
 import sqlite3
 import tempfile
@@ -8,6 +9,9 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+from cryptography.fernet import Fernet
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from fastapi.testclient import TestClient
 from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
@@ -58,6 +62,8 @@ class SiteFlowTests(unittest.TestCase):
             "MONGODB_URI": mongodb,
             "MONGODB_DATABASE": namespace,
             "ACCOUNT_COOKIE_SECURE": "false",
+            "EMBEDDING_PROVIDER": "gemini",
+            "APP_ENCRYPTION_KEY": Fernet.generate_key().decode(),
             "SITE_WIDGET_ORIGIN": "https://chat.example.com",
         }))
         stack.enter_context(patch.dict(app.dependency_overrides, {support_assist: FakeAssist}))
@@ -100,6 +106,169 @@ class SiteFlowTests(unittest.TestCase):
                 "name": "Other", "url": "https://other.example.com",
             })
             self.assertEqual(response.status_code, 403)
+
+    def test_admin_roles_settings_and_daily_visit_deduplication(self):
+        with TestClient(app) as client:
+            owner = self.sign_up(client, "ordinary@example.com")
+            other = self.sign_up(client, "admin@example.com")
+            site_info = self.create_site(client, "alpha.example.com", owner)
+            site = site_info["site"]
+            self.assertEqual(client.get("/admin/settings", headers=owner).status_code, 403)
+            self.assertEqual(client.get("/admin/stats", headers=owner).status_code, 403)
+            self.assertEqual(client.get("/admin/settings").status_code, 401)
+            self.assertEqual(client.get("/account/me", headers=other).json()["role"], "user")
+
+            app.state.account_store.set_role("admin@example.com", "admin")
+            self.assertEqual(client.get("/account/me", headers=other).json()["role"], "admin")
+            default = client.get("/admin/settings", headers=other).json()
+            self.assertEqual(default["embedding"]["model"], "gemini-embedding-001")
+            self.assertEqual(default["fallback"]["provider"], "openai")
+            payload = {"primary": {"provider": "anthropic", "model": "claude-haiku-4-5"},
+                       "fallback": {"provider": "xai", "model": "grok-4.7"}}
+            self.assertEqual(client.put("/admin/settings", headers=owner, json=payload).status_code, 403)
+            self.assertEqual(client.put("/admin/settings", headers=other, json=payload).json(), payload)
+            self.assertEqual(client.get("/admin/settings", headers=other).json()["primary"], payload["primary"])
+            self.assertEqual(client.get(site_info["admin"], headers=other).status_code, 404)
+
+            visit = f"/sites/public/{site['public_key']}/visit"
+            embed = {"X-Embed-Origin": site["origin"]}
+            visitor = {**self.auth(str(uuid4())), **embed}
+            self.assertEqual(client.post(visit, headers=visitor).status_code, 204)
+            self.assertEqual(client.post(visit, headers=visitor).status_code, 204)
+            self.assertEqual(client.post(visit, headers={**self.auth(str(uuid4())), **embed}).status_code, 204)
+            self.assertEqual(client.post(visit, headers={**visitor, "X-Embed-Origin": "https://wrong.example.com"}).status_code, 404)
+            stats = client.get("/admin/stats?days=7", headers=other).json()
+            self.assertEqual((stats["websites"], stats["accounts"]), (1, 2))
+            self.assertEqual(len(stats["daily_visitors"]), 7)
+            self.assertEqual(stats["daily_visitors"][-1]["visitors"], 2)
+            self.assertEqual(stats["visitors_in_period"], 2)
+
+            app.state.account_store.set_role("admin@example.com", "user")
+            self.assertEqual(client.get("/admin/stats", headers=other).status_code, 403)
+
+    def test_only_super_admin_can_manage_user_and_admin_roles(self):
+        with TestClient(app) as client:
+            super_admin = self.sign_up(client, "platform-owner@example.com")
+            admin = self.sign_up(client, "role-admin@example.com")
+            user = self.sign_up(client, "role-user@example.com")
+            account_store = app.state.account_store
+            account_store.set_role("platform-owner@example.com", "super_admin")
+            account_store.set_role("role-admin@example.com", "admin")
+            user_id = client.get("/account/me", headers=user).json()["id"]
+            super_id = client.get("/account/me", headers=super_admin).json()["id"]
+            path = f"/admin/accounts/{user_id}/role"
+
+            self.assertEqual(client.get("/admin/settings", headers=admin).status_code, 200)
+            self.assertEqual(client.get("/admin/accounts", headers=admin).status_code, 403)
+            self.assertEqual(client.patch(path, headers=admin, json={"role": "admin"}).status_code, 403)
+            self.assertEqual(client.patch(path, headers=user, json={"role": "admin"}).status_code, 403)
+
+            accounts = client.get("/admin/accounts", headers=super_admin).json()["accounts"]
+            self.assertEqual({account["role"] for account in accounts}, {"super_admin", "admin", "user"})
+            self.assertEqual(set(accounts[0]), {"id", "email", "role"})
+            self.assertEqual(client.patch(path, headers=super_admin, json={"role": "super_admin"}).status_code, 422)
+            self.assertEqual(client.patch(
+                f"/admin/accounts/{super_id}/role", headers=super_admin, json={"role": "user"},
+            ).status_code, 409)
+            self.assertEqual(client.patch(path, headers=super_admin, json={"role": "admin"}).json()["role"], "admin")
+            self.assertEqual(client.get("/admin/settings", headers=user).status_code, 200)
+            self.assertEqual(client.patch(path, headers=super_admin, json={"role": "user"}).json()["role"], "user")
+            self.assertEqual(client.get("/admin/settings", headers=user).status_code, 403)
+
+    def test_embeddings_from_a_different_model_do_not_mix_with_existing_index(self):
+        with TestClient(app) as client:
+            site_info = self.create_site(client, "embeddings.example.com")
+            site = site_info["site"]
+            embed = {"X-Embed-Origin": site["origin"]}
+            public = f"/sites/public/{site['public_key']}"
+            response = client.post(f"{site_info['admin']}/faqs", headers=site_info["owner"],
+                                   json={"question": "Refund policy?", "answer": "Within 30 days."})
+            self.assertEqual(response.status_code, 201)
+            self.assertTrue(client.get(public, headers=embed).json()["ready"])
+            with patch.dict(os.environ, {"EMBEDDING_PROVIDER": "openai"}):
+                self.assertFalse(client.get(public, headers=embed).json()["ready"])
+
+    def test_admin_permissions_and_database_provider_keys(self):
+        with TestClient(app) as client:
+            supervisor = self.sign_up(client, "owner@example.com")
+            admin = self.sign_up(client, "credential-admin@example.com")
+            account_store = app.state.account_store
+            account_store.set_role("owner@example.com", "super_admin")
+            account_store.set_role("credential-admin@example.com", "admin")
+            url = "/admin/credentials/openai"
+            secret = "example-provider-key-for-test"
+            self.assertEqual(client.put(url, headers=admin, json={"key": secret}).status_code, 204)
+            response = client.get("/admin/credentials", headers=admin)
+            self.assertNotIn(secret, response.text)
+            self.assertEqual(app.state.provider_credentials.get_keys()["openai"], secret)
+            with account_store.database.connection() as connection:
+                row = connection.execute("SELECT encrypted_key FROM provider_credentials WHERE provider = 'openai'").fetchone()
+            self.assertNotIn(secret.encode(), row["encrypted_key"])
+
+            self.assertEqual(client.put("/admin/permissions", headers=admin, json={"permissions": []}).status_code, 403)
+            updated = client.put("/admin/permissions", headers=supervisor, json={"permissions": ["stats.read"]})
+            self.assertEqual(updated.status_code, 200)
+            self.assertEqual(client.get("/admin/access", headers=admin).json()["permissions"], ["stats.read"])
+            self.assertEqual(client.get("/admin/settings", headers=admin).status_code, 403)
+            self.assertEqual(client.delete(url, headers=admin).status_code, 403)
+            self.assertEqual(client.get("/admin/stats", headers=admin).status_code, 200)
+            self.assertEqual(client.delete(url, headers=supervisor).status_code, 204)
+
+    def test_email_otp_works_once_and_password_sign_in_still_works(self):
+        with patch.dict(os.environ, {"SMTP_HOST": "mail.example.com", "SMTP_FROM": "test@example.com"}), TestClient(app) as client:
+            self.sign_up(client, "otp@example.com")
+            sent = {}
+            with patch("app.accounts.routes.send_login_code", side_effect=lambda email, code: sent.update({email: code})):
+                self.assertEqual(client.post("/account/otp/request", json={"email": "otp@example.com"}).status_code, 202)
+                self.assertEqual(client.post("/account/otp/request", json={"email": "unknown@example.com"}).status_code, 202)
+            self.assertEqual(list(sent), ["otp@example.com"])
+            code = sent["otp@example.com"]
+            other = "111111" if code != "111111" else "222222"
+            self.assertEqual(client.post("/account/otp/verify", json={"email": "otp@example.com", "code": other}).status_code, 401)
+            self.assertEqual(client.post("/account/otp/verify", json={"email": "otp@example.com", "code": code}).status_code, 200)
+            self.assertEqual(client.get("/account/me").json()["email"], "otp@example.com")
+            self.assertEqual(client.post("/account/otp/verify", json={"email": "otp@example.com", "code": code}).status_code, 401)
+            self.assertEqual(client.post("/account/login", json={
+                "email": "otp@example.com", "password": "a-test-password-long",
+            }).status_code, 200)
+
+    def test_visitor_pdf_is_retrievable_only_in_its_own_chat(self):
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=360, height=360)
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({
+                NameObject("/F1"): DictionaryObject({
+                    NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                }),
+            }),
+        })
+        content = DecodedStreamObject()
+        content.set_data(b"BT /F1 12 Tf 15 300 Td (Private refund code is 4455.) Tj ET")
+        page[NameObject("/Contents")] = writer._add_object(content)
+        pdf = io.BytesIO()
+        writer.write(pdf)
+        with TestClient(app) as client:
+            info = self.create_site(client, "pdf.example.com")
+            public = f"/sites/public/{info['site']['public_key']}"
+            origin = {"X-Embed-Origin": info["site"]["origin"]}
+            visitor = {**origin, **self.auth(str(uuid4()))}
+            other = {**origin, **self.auth(str(uuid4()))}
+            uploaded = client.post(f"{public}/documents", headers=visitor,
+                                   files={"file": ("private.pdf", pdf.getvalue(), "application/pdf")})
+            self.assertEqual(uploaded.status_code, 201, uploaded.text)
+            document = uploaded.json()
+            self.assertEqual(client.get(f"{public}/documents", headers=other).json()["documents"], [])
+            self.assertEqual(client.delete(f"{public}/documents/{document['id']}", headers=other).status_code, 404)
+            request = {"client_id": str(uuid4()), "message": "What is the refund code?"}
+            reply = client.post(f"{public}/messages", headers=visitor, json=request)
+            self.assertEqual(reply.status_code, 200, reply.text)
+            self.assertIn("4455", reply.json()["reply"])
+            self.assertEqual(reply.json()["sources"], [{"title": "private.pdf · p. 1", "url": None}])
+            self.assertEqual(client.post(f"{public}/messages", headers=other, json=request).status_code, 409)
+            self.assertEqual(client.get(f"{info['admin']}/conversations", headers=info["owner"]).json()["conversations"], [])
+            self.assertEqual(client.delete(f"{public}/documents/{document['id']}", headers=visitor).status_code, 204)
+            self.assertEqual(client.get(f"{public}/documents", headers=visitor).json()["documents"], [])
 
     def test_migration_preserves_widget_id_and_chat_and_allows_one_time_claim(self):
         visitor = str(uuid4())

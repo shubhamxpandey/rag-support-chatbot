@@ -1,0 +1,79 @@
+.admin-access { margin-top: 8vh; }
+.admin-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 0; }
+.admin-metrics .site-card { padding: 18px; }
+.admin-metrics dt { color: #555a73; font-size: .9rem; }
+.admin-metrics dd { margin: 5px 0 0; font-size: 1.7rem; font-weight: 700; }
+.admin-panel-header { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 12px; }
+.admin-panel-header label, .admin-model-fields label { display: grid; gap: 6px; }
+.admin-panel-header select, .admin-model-fields select, .admin-model-fields input {
+  padding: 8px;
+  min-width: 0;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  color: #171c36;
+  background: #f8fafc;
+  font: inherit;
+}
+.admin-graph { margin: 12px 0; }
+.admin-graph figcaption { margin-bottom: 8px; color: #555a73; }
+.admin-bars { height: 185px; display: flex; gap: 2px; border-bottom: 1px solid #cbd5e1; }
+.admin-bar { flex: 1; min-width: 0; display: flex; align-items: end; padding: 0; background: transparent; border: 0; cursor: pointer; }
+.admin-bar span { width: 100%; border-radius: 4px 4px 0 0; background: #a79bed; }
+.admin-bar:hover span, .admin-bar[aria-pressed="true"] span { background: #5444cf; }
+.admin-graph-axis { display: flex; justify-content: space-between; margin-top: 8px; font-size: .85rem; color: #555a73; }
+.admin-graph-note { font-size: .85rem; }
+.admin-model-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 14px 0; }
+.admin-model-fields { display: grid; align-content: start; gap: 10px; min-width: 0; border: 1px solid #dce4ef; border-radius: 10px; }
+.admin-model-fields legend { font-weight: 650; }
+.admin-model-fields label, .admin-configured, .admin-unconfigured { font-size: .9rem; }
+.admin-configured { color: #17603b; }
+.admin-unconfigured { color: #8b4923; }
+.site-card .admin-notice { margin-top: 10px; }
+@media (max-width: 620px) {
+  .admin-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .admin-model-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.admin-access-list { list-style: none; padding: 0; }
+.admin-access-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(135px, auto);
+  align-items: center;
+  gap: 12px;
+  padding-block: 12px;
+  border-top: 1px solid #e2e4f1;
+}
+.admin-account-email { overflow-wrap: anywhere; }
+.admin-access-row select {
+  font: inherit;
+  padding: 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  color: #171c36;
+  background: #f8fafc;
+}
+@media (max-width: 480px) {
+  .admin-access-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+}
+.admin-workspace { background: #f5f7fb; }
+.admin-workspace .admin-rail { background: #132342; border: 0; color: #e5edf9; }
+.admin-workspace .admin-rail .site-brand { color: #fff; }
+.admin-workspace .admin-rail .site-brand-icon { color: #192743; background: #f1c991; }
+.admin-workspace .admin-rail .site-dashboard-sections button { color: #e5edf9; }
+.admin-workspace .admin-rail .site-dashboard-sections button:hover,
+.admin-workspace .admin-rail .site-dashboard-sections button[aria-pressed="true"] { color: #fff; background: #273d63; }
+.admin-workspace .admin-rail .site-dashboard-link { color: #edf3ff; background: #1d3154; border-color: #3c5071; }
+.admin-page-header { display: flex; align-items: center; gap: 12px; }
+.admin-page-header > span { display: grid; place-items: center; width: 44px; height: 44px; flex: 0 0 44px; border-radius: 13px; background: #e4ebff; color: #334b91; font-size: 1.18rem; }
+.admin-page-header h1 { margin: 0; font-size: clamp(1.65rem, 3.4vw, 2.3rem); letter-spacing: -.04em; }
+.admin-workspace .site-card { box-shadow: 0 6px 26px #18284a0c; }
+.admin-metrics .site-card { border-top: 3px solid #8da8ef; }
+.admin-metrics .site-card:nth-child(3n + 2) { border-top-color: #bc9ce8; }
+.admin-metrics .site-card:nth-child(3n) { border-top-color: #89cbb4; }
+.admin-key-card { display: flex; flex-direction: column; gap: 9px; }
+.admin-key-card h2, .admin-key-card p { margin: 0; }
+.admin-key-card input { width: 100%; padding: 9px; border: 1px solid #cbd5e1; border-radius: 7px; background: #f8fafc; }
+.admin-permission-form { display: grid; gap: 12px; }
+.admin-permission-form fieldset { display: flex; gap: 10px 18px; flex-wrap: wrap; border: 1px solid #dce4ef; border-radius: 8px; }
+.admin-permission-form legend { font-weight: 650; }
+.admin-permission-form label { display: flex; align-items: center; gap: 7px; }
+.admin-permission-form button { justify-self: start; }

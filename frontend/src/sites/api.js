@@ -2,6 +2,7 @@ const configuredUrl = String(import.meta.env.VITE_CHATBOT_API_URL ?? '').trim()
 const baseUrl = (import.meta.env.DEV ? '/chatbot-api' : configuredUrl || '/chatbot-api').replace(/\/$/, '')
 
 async function call(path, { token, origin, body, signal, method = body ? 'POST' : 'GET', timeout = 12000 } = {}) {
+  const isUpload = body instanceof FormData
   const response = await fetch(`${baseUrl}${path}`, {
     method,
     cache: 'no-store',
@@ -10,10 +11,11 @@ async function call(path, { token, origin, body, signal, method = body ? 'POST' 
     headers: {
       ...(token && { Authorization: `Bearer ${token}` }),
       ...(origin && { 'X-Embed-Origin': origin }),
-      ...(body && { 'Content-Type': 'application/json' }),
+      ...(body && !isUpload && { 'Content-Type': 'application/json' }),
     },
-    body: body && JSON.stringify(body),
+    body: isUpload ? body : body && JSON.stringify(body),
   })
+  if (response.status === 204) return null
   const data = await response.json().catch(() => null)
   if (!response.ok || !data) {
     const detail = typeof data?.detail === 'string' ? data.detail : 'The request could not be completed.'
@@ -26,7 +28,23 @@ export const accountApi = {
   me: (signal) => call('/account/me', { signal }),
   signUp: (body) => call('/account/signup', { body }),
   signIn: (body) => call('/account/login', { body }),
+  sendCode: (email) => call('/account/otp/request', { body: { email } }),
+  verifyCode: (email, code) => call('/account/otp/verify', { body: { email, code } }),
   signOut: () => call('/account/logout', { method: 'POST' }),
+}
+
+export const adminApi = {
+  access: (signal) => call('/admin/access', { signal }),
+  permissions: (signal) => call('/admin/permissions', { signal }),
+  savePermissions: (permissions) => call('/admin/permissions', { method: 'PUT', body: { permissions } }),
+  credentials: (signal) => call('/admin/credentials', { signal }),
+  saveCredential: (provider, key) => call(`/admin/credentials/${provider}`, { method: 'PUT', body: { key } }),
+  deleteCredential: (provider) => call(`/admin/credentials/${provider}`, { method: 'DELETE' }),
+  settings: (signal) => call('/admin/settings', { signal }),
+  saveSettings: (body) => call('/admin/settings', { method: 'PUT', body }),
+  stats: (days, signal) => call(`/admin/stats?days=${days}`, { signal }),
+  accounts: (offset, signal) => call(`/admin/accounts?offset=${offset}`, { signal }),
+  setRole: (id, role) => call(`/admin/accounts/${id}/role`, { method: 'PATCH', body: { role } }),
 }
 
 export const websitesApi = {
@@ -60,6 +78,18 @@ export const sitesApi = {
     `/sites/public/${encodeURIComponent(key)}/conversation${before ? `?before=${before}` : ''}`,
     { origin, token, signal },
   ),
+  documents: (key, origin, token, signal) => call(`/sites/public/${encodeURIComponent(key)}/documents`, { origin, token, signal }),
+  uploadDocument: (key, origin, token, file) => {
+    const body = new FormData()
+    body.set('file', file)
+    return call(`/sites/public/${encodeURIComponent(key)}/documents`, { origin, token, body, timeout: 180000 })
+  },
+  deleteDocument: (key, origin, token, id) => call(`/sites/public/${encodeURIComponent(key)}/documents/${id}`, {
+    origin, token, method: 'DELETE',
+  }),
+  visit: (key, origin, token) => call(`/sites/public/${encodeURIComponent(key)}/visit`, {
+    origin, token, method: 'POST',
+  }),
   send: (key, origin, token, body) => call(`/sites/public/${encodeURIComponent(key)}/messages`, {
     origin, token, body, timeout: 70000,
   }),

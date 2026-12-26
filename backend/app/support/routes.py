@@ -124,7 +124,12 @@ class Article(BaseModel):
     body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 
 
-def support_assist():
+def support_assist(request: Request):
+    settings = getattr(request.app.state, "model_settings_store", None)
+    if settings is not None:
+        from app.sites.model_providers import WebsiteAssist
+
+        return WebsiteAssist(settings.get(), request.app.state.provider_credentials.get_keys())
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key or key == "your_gemini_api_key":
         raise HTTPException(503, "Set GEMINI_API_KEY to use knowledge indexing and AI drafts.")

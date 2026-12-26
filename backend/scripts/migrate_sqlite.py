@@ -80,7 +80,9 @@ def insert_rows(connection, table, columns, records):
         return
     query = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
         sql.Identifier(table), sql.SQL(", ").join(map(sql.Identifier, columns)),
-        sql.SQL(", ").join(sql.Placeholder() for _ in columns),
+        sql.SQL(", ").join(
+            sql.SQL("%s::public.vector") if column == "embedding" else sql.Placeholder() for column in columns
+        ),
     )
     connection.cursor().executemany(query, records)
 
@@ -111,11 +113,11 @@ def migrate(path):
                 (row["site_id"], Jsonb(json.loads(row["settings"]))) for row in snapshot["settings"]
             ])
             insert_rows(connection, "site_chunks", ("id", "site_id", "url", "title", "excerpt", "embedding"), [
-                (row["id"], row["site_id"], row["url"], row["title"], row["excerpt"], Jsonb(json.loads(row["embedding"])))
+                (row["id"], row["site_id"], row["url"], row["title"], row["excerpt"], row["embedding"])
                 for row in snapshot["chunks"]
             ])
             insert_rows(connection, "site_faqs", ("id", "site_id", "question", "answer", "embedding"), [
-                (row["id"], row["site_id"], row["question"], row["answer"], Jsonb(json.loads(row["embedding"])))
+                (row["id"], row["site_id"], row["question"], row["answer"], row["embedding"])
                 for row in snapshot["faqs"]
             ])
             for table in ("indexed_sites", "site_chunks", "site_faqs"):

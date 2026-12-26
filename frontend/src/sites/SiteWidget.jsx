@@ -3,6 +3,7 @@ import { CloseOutlined, MessageFilled } from '@ant-design/icons'
 import { usePolling } from '../support/usePolling'
 import { ChatPanel, chatTheme } from './ChatPanel'
 import { sitesApi } from './api'
+import PdfAttachments from './PdfAttachments'
 import './sites.css'
 
 const siteKey = new URLSearchParams(window.location.search).get('key')
@@ -42,12 +43,17 @@ export default function SiteWidget() {
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(null)
   const [error, setError] = useState('')
+  const [documents, setDocuments] = useState([])
+  const [documentError, setDocumentError] = useState('')
+  const [documentAction, setDocumentAction] = useState(null)
   const request = useRef(null)
+  const sessionCache = useRef('')
   const widget = useRef(null)
   const launcher = useRef(null)
   const interacted = useRef(false)
   const loadingOlder = useRef(false)
   const host = site?.origin
+  const hasKnowledge = Boolean(site?.ready || documents.some((document) => document.ready))
 
   useEffect(() => {
     if (!siteKey || window.parent === window) return
@@ -67,6 +73,17 @@ export default function SiteWidget() {
       window.removeEventListener('message', configure)
     }
   }, [])
+
+  useEffect(() => {
+    if (host && !session) {
+      sessionCache.current ||= restoreSession() || newSession()
+      setSession(sessionCache.current)
+    }
+  }, [host, session])
+
+  useEffect(() => {
+    if (host && session) sitesApi.visit(siteKey, host, session).catch(() => {})
+  }, [host, session])
 
   const refreshConfig = useCallback(async (signal, cancelled) => {
     try {
@@ -110,6 +127,45 @@ export default function SiteWidget() {
     if (interacted.current) (open ? widget.current?.querySelector('[aria-label="Close chat"]') : launcher.current)?.focus()
   }, [host, open])
 
+  useEffect(() => {
+    if (!open || !host || !session) return
+    const controller = new AbortController()
+    sitesApi.documents(siteKey, host, session, controller.signal)
+      .then((data) => { if (!controller.signal.aborted) setDocuments(data.documents) })
+      .catch((failure) => { if (!controller.signal.aborted) setDocumentError(failure.message) })
+    return () => controller.abort()
+  }, [open, host, session])
+
+  async function upload(file) {
+    setDocumentError('')
+    if (file.size > 8 * 1024 * 1024) {
+      setDocumentError('Upload a PDF up to 8 MB.')
+      return
+    }
+    setDocumentAction('upload')
+    try {
+      const document = await sitesApi.uploadDocument(siteKey, host, session, file)
+      setDocuments((previous) => [...previous, document])
+    } catch (failure) {
+      setDocumentError(failure.message)
+    } finally {
+      setDocumentAction(null)
+    }
+  }
+
+  async function removeDocument(id) {
+    setDocumentError('')
+    setDocumentAction('remove')
+    try {
+      await sitesApi.deleteDocument(siteKey, host, session, id)
+      setDocuments((previous) => previous.filter((document) => document.id !== id))
+    } catch (failure) {
+      setDocumentError(failure.message)
+    } finally {
+      setDocumentAction(null)
+    }
+  }
+
   async function loadOlder() {
     if (loadingOlder.current || !hasOlder) return
     loadingOlder.current = true
@@ -126,13 +182,13 @@ export default function SiteWidget() {
 
   async function send(value, clientId) {
     const message = value.trim()
-    if (!message || !site.ready || sending) return
+    if (!message || !hasKnowledge || sending || documentAction) return
     const pending = { client_id: clientId ?? crypto.randomUUID(), message }
     request.current = pending
     setSending(pending)
     setDraft('')
     setError('')
-    const token = session || newSession()
+    const token = session || (sessionCache.current ||= restoreSession() || newSession())
     if (!session) setSession(token)
     try {
       const turn = await sitesApi.send(siteKey, host, token, pending)
@@ -166,9 +222,12 @@ export default function SiteWidget() {
       {open && (
         <section className="site-widget-window" ref={widget} aria-label={`${title || site.name} chat`}>
           <ChatPanel title={title || site.name} accentColor={accentColor} suggestions={suggestions}
-            greeting={site.ready ? greeting || `Hi! Ask me a question about ${site.name}.` : 'The website knowledge is being set up. Please check back shortly.'}
+            greeting={hasKnowledge ? greeting || `Hi! Ask me a question about ${site.name}.` : 'Attach a PDF to ask a question while the website knowledge is being set up.'}
             turns={displayedTurns} draft={draft} onDraft={setDraft} onSend={send}
-            ready={site.ready && (!session || loaded)} working={Boolean(sending || latest?.status === 'pending')}
+            ready={hasKnowledge && !documentAction && (!session || loaded)} working={Boolean(sending || latest?.status === 'pending')}
+            attachments={<PdfAttachments documents={documents}
+              busy={documentAction || (!session || sending || latest?.status === 'pending' ? 'waiting' : null)}
+              error={documentError} onUpload={upload} onRemove={removeDocument} />}
             error={error} onClose={toggle} onOlder={hasOlder ? loadOlder : null}
             onRetry={retry ? () => send(retry.message, retry.client_id) : null} />
         </section>
