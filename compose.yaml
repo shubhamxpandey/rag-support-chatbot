@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: website_assistant
+      POSTGRES_USER: website_assistant
+      POSTGRES_PASSWORD: website_assistant_dev
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U website_assistant -d website_assistant"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  mongo:
+    image: mongo:8
+    command: ["--replSet", "website-rs", "--bind_ip_all"]
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "try { if (!rs.status().ok) quit(1); } catch (error) { rs.initiate({_id:'website-rs',members:[{_id:0,host:'localhost:27017'}]}); quit(1); } if (!db.hello().isWritablePrimary) quit(1);"]
+      interval: 4s
+      timeout: 4s
+      retries: 20
+
+volumes:
+  postgres-data:
+  mongo-data:

@@ -1,130 +1,161 @@
 import hashlib
-import json
 import secrets
 from time import time
+
+from psycopg.types.json import Jsonb
 
 
 class SiteStore:
     def __init__(self, database):
         self.database = database
 
-    def initialize(self):
-        with self.database.connect() as connection:
-            connection.executescript("""
-                CREATE TABLE IF NOT EXISTS indexed_sites (
-                    id INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    origin TEXT NOT NULL,
-                    public_key TEXT NOT NULL UNIQUE,
-                    owner_digest TEXT NOT NULL UNIQUE,
-                    status TEXT NOT NULL DEFAULT 'idle',
-                    error TEXT,
-                    job_id TEXT,
-                    started_at INTEGER NOT NULL DEFAULT 0,
-                    page_count INTEGER NOT NULL DEFAULT 0,
-                    indexed_at INTEGER,
-                    answer_hour INTEGER NOT NULL DEFAULT 0,
-                    answer_count INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS site_chunks (
-                    id INTEGER PRIMARY KEY,
-                    site_id INTEGER NOT NULL REFERENCES indexed_sites(id) ON DELETE CASCADE,
-                    url TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    excerpt TEXT NOT NULL,
-                    embedding TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS site_chunks_site ON site_chunks (site_id);
-            """)
-
-    def create(self, name, origin):
-        owner_token = secrets.token_urlsafe(32)
+    def create(self, owner_id, name, origin):
         public_key = "site_" + secrets.token_urlsafe(18)
-        with self.database.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if connection.execute("SELECT count(*) FROM indexed_sites").fetchone()[0] >= 30:
-                return None
-            site = connection.execute("""
-                INSERT INTO indexed_sites (name, origin, public_key, owner_digest)
-                VALUES (?, ?, ?, ?) RETURNING *
-            """, (name, origin, public_key, self._digest(owner_token))).fetchone()
-            return site, owner_token
-
-    def owner_site(self, owner_token):
-        with self.database.connect() as connection:
-            return connection.execute(
-                "SELECT * FROM indexed_sites WHERE owner_digest = ?", (self._digest(owner_token),)
+        with self.database.connection() as connection:
+            connection.execute("SELECT id FROM accounts WHERE id = %s FOR UPDATE", (owner_id,))
+            count = connection.execute(
+                "SELECT count(*) AS total FROM indexed_sites WHERE owner_id = %s", (owner_id,)
             ).fetchone()
+            if count["total"] >= 30:
+                return None
+            return connection.execute("""
+                INSERT INTO indexed_sites (owner_id, name, origin, public_key)
+                VALUES (%s, %s, %s, %s) RETURNING *
+            """, (owner_id, name, origin, public_key)).fetchone()
+
+    def owner_site(self, owner_id, site_id):
+        with self.database.connection() as connection:
+            return connection.execute(
+                "SELECT * FROM indexed_sites WHERE owner_id = %s AND id = %s", (owner_id, site_id)
+            ).fetchone()
+
+    def list_sites(self, owner_id):
+        with self.database.connection() as connection:
+            return connection.execute(
+                "SELECT * FROM indexed_sites WHERE owner_id = %s ORDER BY id", (owner_id,)
+            ).fetchall()
+
+    def claim_legacy_site(self, owner_id, key):
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        with self.database.connection() as connection:
+            return connection.execute("""
+                UPDATE indexed_sites SET owner_id = %s, legacy_owner_digest = NULL
+                WHERE legacy_owner_digest = %s AND owner_id IS NULL RETURNING *
+            """, (owner_id, digest)).fetchone()
 
     def public_site(self, public_key):
-        with self.database.connect() as connection:
-            return connection.execute(
-                "SELECT id, name, origin, page_count FROM indexed_sites WHERE public_key = ?",
-                (public_key,),
+        with self.database.connection() as connection:
+            return connection.execute("""
+                SELECT s.id, s.name, s.origin, s.page_count, w.settings,
+                       EXISTS (SELECT 1 FROM site_faqs WHERE site_id = s.id) AS has_faqs
+                FROM indexed_sites s LEFT JOIN site_widget_settings w ON w.site_id = s.id
+                WHERE s.public_key = %s
+            """, (public_key,)).fetchone()
+
+    def widget_settings(self, site_id):
+        with self.database.connection() as connection:
+            row = connection.execute(
+                "SELECT settings FROM site_widget_settings WHERE site_id = %s", (site_id,)
             ).fetchone()
+        return row["settings"] if row else {}
+
+    def save_widget_settings(self, site_id, settings):
+        with self.database.connection() as connection:
+            connection.execute("""
+                INSERT INTO site_widget_settings (site_id, settings) VALUES (%s, %s)
+                ON CONFLICT (site_id) DO UPDATE SET settings = excluded.settings
+            """, (site_id, Jsonb(settings)))
+
+    def faqs(self, site_id):
+        with self.database.connection() as connection:
+            return [dict(row) for row in connection.execute("""
+                SELECT id, question, answer FROM site_faqs WHERE site_id = %s ORDER BY id DESC
+            """, (site_id,))]
+
+    def save_faq(self, site_id, faq_id, question, answer, embedding):
+        with self.database.connection() as connection:
+            connection.execute("SELECT id FROM indexed_sites WHERE id = %s FOR UPDATE", (site_id,))
+            if faq_id is None:
+                count = connection.execute("SELECT count(*) AS total FROM site_faqs WHERE site_id = %s", (site_id,))
+                if count.fetchone()["total"] >= 100:
+                    return "limited", None
+                row = connection.execute("""
+                    INSERT INTO site_faqs (site_id, question, answer, embedding) VALUES (%s, %s, %s, %s)
+                    RETURNING id, question, answer
+                """, (site_id, question, answer, Jsonb(embedding))).fetchone()
+            else:
+                row = connection.execute("""
+                    UPDATE site_faqs SET question = %s, answer = %s, embedding = %s
+                    WHERE id = %s AND site_id = %s RETURNING id, question, answer
+                """, (question, answer, Jsonb(embedding), faq_id, site_id)).fetchone()
+            return ("saved", dict(row)) if row else ("missing", None)
+
+    def delete_faq(self, site_id, faq_id):
+        with self.database.connection() as connection:
+            return bool(connection.execute(
+                "DELETE FROM site_faqs WHERE site_id = %s AND id = %s", (site_id, faq_id)
+            ).rowcount)
 
     def start_crawl(self, site_id):
         now = int(time())
         job_id = secrets.token_urlsafe(18)
-        with self.database.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.database.connection() as connection:
+            connection.execute("SELECT pg_advisory_xact_lock(81023002)")
             active_count = connection.execute(
-                "SELECT count(*) FROM indexed_sites WHERE status = 'running' AND started_at > ?",
+                "SELECT count(*) AS total FROM indexed_sites WHERE status = 'running' AND started_at > %s",
                 (now - 480,),
-            ).fetchone()[0]
-            if active_count >= 2:
+            ).fetchone()
+            if active_count["total"] >= 2:
                 return None
             job = connection.execute("""
-                UPDATE indexed_sites SET status = 'running', job_id = ?, started_at = ?, error = NULL
-                WHERE id = ? AND started_at <= ?
-                AND (status != 'running' OR started_at <= ?) RETURNING job_id
+                UPDATE indexed_sites SET status = 'running', job_id = %s, started_at = %s, error = NULL
+                WHERE id = %s AND started_at <= %s
+                AND (status != 'running' OR started_at <= %s) RETURNING job_id
             """, (job_id, now, site_id, now - 30, now - 480)).fetchone()
             return job["job_id"] if job else None
 
     def finish_crawl(self, site_id, job_id, pages, chunks):
-        with self.database.connect() as connection:
+        with self.database.connection() as connection:
             job = connection.execute("""
                 UPDATE indexed_sites
-                SET status = 'ready', indexed_at = ?, page_count = ?, job_id = NULL
-                WHERE id = ? AND job_id = ? RETURNING id
+                SET status = 'ready', indexed_at = %s, page_count = %s, job_id = NULL
+                WHERE id = %s AND job_id = %s RETURNING id
             """, (int(time()), len(pages), site_id, job_id)).fetchone()
             if job is None:
                 return
-            connection.execute("DELETE FROM site_chunks WHERE site_id = ?", (site_id,))
-            connection.executemany("""
-                INSERT INTO site_chunks (site_id, url, title, excerpt, embedding) VALUES (?, ?, ?, ?, ?)
-            """, [(site_id, page.url, page.title, excerpt, json.dumps(vector)) for page, excerpt, vector in chunks])
+            connection.execute("DELETE FROM site_chunks WHERE site_id = %s", (site_id,))
+            connection.cursor().executemany("""
+                INSERT INTO site_chunks (site_id, url, title, excerpt, embedding) VALUES (%s, %s, %s, %s, %s)
+            """, [(site_id, page.url, page.title, excerpt, Jsonb(vector)) for page, excerpt, vector in chunks])
 
     def fail_crawl(self, site_id, job_id, message):
-        with self.database.connect() as connection:
+        with self.database.connection() as connection:
             connection.execute("""
-                UPDATE indexed_sites SET status = 'error', error = ?, job_id = NULL
-                WHERE id = ? AND job_id = ?
+                UPDATE indexed_sites SET status = 'error', error = %s, job_id = NULL
+                WHERE id = %s AND job_id = %s
             """, (message, site_id, job_id))
 
     def charge_answer(self, site_id):
         hour = int(time()) // 3600
-        with self.database.connect() as connection:
+        with self.database.connection() as connection:
             return connection.execute("""
                 UPDATE indexed_sites
-                SET answer_count = CASE WHEN answer_hour = ? THEN answer_count + 1 ELSE 1 END, answer_hour = ?
-                WHERE id = ? AND (answer_hour != ? OR answer_count < 60)
+                SET answer_count = CASE WHEN answer_hour = %s THEN answer_count + 1 ELSE 1 END, answer_hour = %s
+                WHERE id = %s AND (answer_hour <> %s OR answer_count < 60)
                 RETURNING id
             """, (hour, hour, site_id, hour)).fetchone() is not None
 
     def chunks(self, site_id):
-        with self.database.connect() as connection:
+        with self.database.connection() as connection:
             return connection.execute("""
-                SELECT id, title, url, excerpt, embedding FROM site_chunks WHERE site_id = ?
-            """, (site_id,)).fetchall()
+                SELECT id, title, url, excerpt, embedding FROM site_chunks WHERE site_id = %s
+                UNION ALL
+                SELECT -id, question, NULL, answer, embedding FROM site_faqs WHERE site_id = %s
+            """, (site_id, site_id)).fetchall()
 
     def indexed_pages(self, site_id):
-        with self.database.connect() as connection:
+        with self.database.connection() as connection:
             return [dict(row) for row in connection.execute(
-                "SELECT DISTINCT url, title FROM site_chunks WHERE site_id = ? ORDER BY url",
+                "SELECT DISTINCT url, title FROM site_chunks WHERE site_id = %s ORDER BY url",
                 (site_id,),
             )]
-
-    @staticmethod
-    def _digest(token):
-        return hashlib.sha256(token.encode()).hexdigest()

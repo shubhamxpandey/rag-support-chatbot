@@ -1,45 +1,99 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { CodeOutlined, FileTextOutlined, MessageOutlined, RobotOutlined, SettingOutlined } from '@ant-design/icons'
 import { usePolling } from '../support/usePolling'
-import { sitesApi } from './api'
+import { accountApi, websiteApi, websitesApi } from './api'
+import ChatExample from './ChatExample'
+import ConversationReview from './ConversationReview'
+import FaqManager from './FaqManager'
+import WidgetSettings from './WidgetSettings'
 import './sites.css'
 
-export default function Dashboard() {
-  const [setup, setSetup] = useState(null)
+const sections = [
+  { label: 'Install', Icon: CodeOutlined },
+  { label: 'Knowledge', Icon: FileTextOutlined },
+  { label: 'Widget settings', Icon: SettingOutlined },
+  { label: 'Conversations', Icon: MessageOutlined },
+]
+
+function Brand() {
   return (
-    <main className="site-dashboard">
+    <a className="site-brand" href="/">
+      <span className="site-brand-icon" aria-hidden="true"><RobotOutlined /></span>
+      Website Assistant
+    </a>
+  )
+}
+
+export default function Dashboard() {
+  const [account, setAccount] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [sessionError, setSessionError] = useState('')
+  const [signingIn, setSigningIn] = useState(false)
+  const [siteId, setSiteId] = useState(null)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    accountApi.me(controller.signal).then((user) => {
+      if (!controller.signal.aborted) setAccount(user)
+    }).catch((error) => {
+      if (!controller.signal.aborted && error.status !== 401) setSessionError(error.message)
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false)
+    })
+    return () => controller.abort()
+  }, [])
+
+  async function signOut() {
+    try {
+      await accountApi.signOut()
+      setAccount(null)
+      setSiteId(null)
+      setSigningIn(true)
+      setSessionError('')
+    } catch (error) {
+      setSessionError(error.message)
+    }
+  }
+
+  if (account && siteId) {
+    return <SitePanel key={siteId} siteId={siteId} onBack={() => setSiteId(null)} />
+  }
+  if (account) return <WebsiteList account={account} onOpen={setSiteId} onSignOut={signOut} sessionError={sessionError} />
+
+  return (
+    <main className="site-dashboard site-onboarding">
       <header className="site-dashboard-header">
-        <a className="site-brand" href="/">Website Assistant</a>
-        <nav aria-label="Navigation">
-          <a href="/crm">CRM assistant</a>
-          <a href="/inbox">Agent inbox</a>
-          {setup && <button type="button" className="site-button-secondary" onClick={() => setSetup(null)}>Lock dashboard</button>}
-        </nav>
+        <Brand />
+        <button type="button" className="site-button-secondary" onClick={() => setSigningIn(!signingIn)}>
+          {signingIn ? 'Create an account' : 'Sign in'}
+        </button>
       </header>
-      {setup ? <SitePanel setup={setup} /> : <AccessForm onAccess={setSetup} />}
+      <div className="site-onboarding-layout">
+        <section className="site-onboarding-intro">
+          <h1>An AI chatbot for your website</h1>
+          <p>Answer visitor questions using your pages and FAQs. Add a chat widget to your site with one snippet.</p>
+          <ChatExample />
+        </section>
+        {loading ? <div className="site-access" role="status">Opening Website Assistant…</div> : (
+          <AccountForm key={String(signingIn)} signingIn={signingIn} onAccess={setAccount} sessionError={sessionError} />
+        )}
+      </div>
     </main>
   )
 }
 
-function AccessForm({ onAccess }) {
-  const [existing, setExisting] = useState(false)
+function AccountForm({ signingIn, onAccess, sessionError }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
   async function submit(event) {
     event.preventDefault()
     const fields = new FormData(event.currentTarget)
-    const key = String(fields.get('key')).trim()
     setBusy(true)
     setError('')
     try {
-      if (existing) {
-        onAccess({ site: await sitesApi.site(key), owner_key: key })
-      } else {
-        onAccess({
-          ...await sitesApi.create(key, { name: fields.get('name'), url: fields.get('url') }),
-          showOwnerKey: true,
-        })
-      }
+      const authenticate = signingIn ? accountApi.signIn : accountApi.signUp
+      onAccess(await authenticate({ email: String(fields.get('email')).trim(), password: fields.get('password') }))
     } catch (failure) {
       setError(failure.message)
     } finally {
@@ -48,28 +102,109 @@ function AccessForm({ onAccess }) {
   }
 
   return (
-    <section className="site-card site-access">
-      <h1>{existing ? 'Open your dashboard' : 'Add your website'}</h1>
-      <form key={String(existing)} className="site-fields" onSubmit={submit}>
-        {!existing && (
-          <>
-            <label htmlFor="site-name">Website name</label>
-            <input id="site-name" name="name" maxLength={80} placeholder="Acme Store" required />
-            <label htmlFor="site-url">Website URL</label>
-            <input id="site-url" name="url" type="url" maxLength={2048} placeholder="https://www.example.com" required />
-          </>
-        )}
-        <label htmlFor="site-key">{existing ? 'Private dashboard key' : 'Enrollment key'}</label>
-        <input id="site-key" name="key" type="password" autoComplete="off" required />
+    <section className="site-access">
+      <h2>{signingIn ? 'Sign in to your dashboard' : 'Create your account'}</h2>
+      <p>{signingIn ? 'Open your websites and manage their AI chatbots.' : 'Create an account to add a website and install your AI chatbot.'}</p>
+      <form className="site-fields" onSubmit={submit}>
+        <label htmlFor="account-email">Email</label>
+        <input id="account-email" name="email" type="email" autoComplete="email" maxLength={254} required />
+        <label htmlFor="account-password">Password</label>
+        <input id="account-password" name="password" type="password" minLength={12} maxLength={128}
+          autoComplete={signingIn ? 'current-password' : 'new-password'} required />
+        {!signingIn && <small>Use at least 12 characters.</small>}
         <button type="submit" className="site-button" disabled={busy}>
-          {busy ? 'Opening…' : existing ? 'Open dashboard' : 'Create website'}
+          {busy ? 'Please wait…' : signingIn ? 'Sign in' : 'Create account'}
         </button>
       </form>
-      {error && <p role="alert" className="site-error">{error}</p>}
-      <button type="button" className="site-link" disabled={busy} onClick={() => { setExisting(!existing); setError('') }}>
-        {existing ? 'Add a new website' : 'I already have a dashboard key'}
-      </button>
+      {(error || sessionError) && <p role="alert" className="site-error">{error || sessionError}</p>}
     </section>
+  )
+}
+
+function WebsiteList({ account, onOpen, onSignOut, sessionError }) {
+  const [sites, setSites] = useState([])
+  const [claiming, setClaiming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    const controller = new AbortController()
+    websitesApi.list(controller.signal).then((result) => {
+      if (!controller.signal.aborted) setSites(result.sites)
+    }).catch((failure) => {
+      if (!controller.signal.aborted) setError(failure.message)
+    })
+    return () => controller.abort()
+  }, [])
+
+  async function submit(event) {
+    event.preventDefault()
+    const fields = new FormData(event.currentTarget)
+    setBusy(true)
+    setError('')
+    try {
+      const site = claiming
+        ? await websitesApi.claim(String(fields.get('key')).trim())
+        : await websitesApi.create({ name: fields.get('name'), url: fields.get('url') })
+      onOpen(site.id)
+    } catch (failure) {
+      setError(failure.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <main className="site-dashboard site-onboarding">
+      <header className="site-dashboard-header">
+        <Brand />
+        <button type="button" className="site-button-secondary" onClick={onSignOut}>Sign out</button>
+      </header>
+      <div className="site-website-list">
+        <header className="site-title">
+          <h1>Your websites</h1>
+          <p>{account.email}</p>
+        </header>
+        {sites.length > 0 && (
+          <ul className="site-review-list">
+            {sites.map((site) => (
+              <li key={site.id}>
+                <button type="button" className="site-button-secondary" onClick={() => onOpen(site.id)}>
+                  <strong>{site.name}</strong>
+                  <span>{site.origin}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <section className="site-card">
+          <h2>{claiming ? 'Link an imported pilot website' : 'Add your website'}</h2>
+          <form key={String(claiming)} className="site-fields" onSubmit={submit}>
+            {claiming ? (
+              <>
+                <label htmlFor="legacy-key">Previous dashboard key</label>
+                <input id="legacy-key" name="key" type="password" required maxLength={160} />
+              </>
+            ) : (
+              <>
+                <label htmlFor="site-name">Website name</label>
+                <input id="site-name" name="name" maxLength={80} placeholder="Acme Store" required />
+                <label htmlFor="site-url">Website URL</label>
+                <input id="site-url" name="url" type="url" maxLength={2048} placeholder="https://www.example.com" required />
+              </>
+            )}
+            <button type="submit" className="site-button" disabled={busy}>
+              {busy ? 'Opening…' : claiming ? 'Link website' : 'Create website'}
+            </button>
+          </form>
+          <button type="button" className="site-button-secondary site-import-toggle" disabled={busy}
+            onClick={() => { setClaiming(!claiming); setError('') }}>
+            {claiming ? 'Add a new website' : 'Link an imported website'}
+          </button>
+          {(error || sessionError) && <p role="alert" className="site-error">{error || sessionError}</p>}
+        </section>
+      </div>
+    </main>
   )
 }
 
@@ -97,15 +232,16 @@ function CopyValue({ id, label, value, multiline }) {
   )
 }
 
-function SitePanel({ setup }) {
-  const [site, setSite] = useState(setup.site)
+function SitePanel({ siteId, onBack }) {
+  const api = useMemo(() => websiteApi(siteId), [siteId])
+  const [site, setSite] = useState(null)
+  const [section, setSection] = useState('Install')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const token = setup.owner_key
 
   const load = useCallback(async (signal, cancelled) => {
     try {
-      const current = await sitesApi.site(token, signal)
+      const current = await api.site(signal)
       if (!cancelled.aborted) {
         setSite(current)
         setError('')
@@ -113,20 +249,30 @@ function SitePanel({ setup }) {
     } catch (failure) {
       if (!cancelled.aborted) setError(failure.message)
     }
-  }, [token])
-  usePolling(load, site.status === 'running')
+  }, [api])
+  usePolling(load, !site || site.status === 'running')
 
   async function crawl() {
     setError('')
     setBusy(true)
     try {
-      await sitesApi.crawl(token)
+      await api.crawl()
       setSite((current) => ({ ...current, status: 'running', error: null }))
     } catch (failure) {
       setError(failure.message)
     } finally {
       setBusy(false)
     }
+  }
+
+  if (!site) {
+    return (
+      <main className="site-dashboard site-onboarding">
+        <header className="site-dashboard-header"><Brand /></header>
+        <p role="status">{error || 'Loading website…'}</p>
+        <button type="button" className="site-button-secondary" onClick={onBack}>Your websites</button>
+      </main>
+    )
   }
 
   const snippet = `<script async src="${site.script_url}" data-site-key="${site.public_key}"></script>`
@@ -138,44 +284,61 @@ function SitePanel({ setup }) {
   }
 
   return (
-    <div className="site-overview">
-      <section className="site-title">
-        <h1>{site.name}</h1>
-        <a href={site.origin} target="_blank" rel="noreferrer">{site.origin}</a>
-      </section>
-      {setup.showOwnerKey && (
-        <section className="site-card">
-          <h2>Save your dashboard key</h2>
-          <p>You’ll need this private key to open this dashboard again.</p>
-          <CopyValue id="owner-key" label="Private dashboard key" value={token} />
-        </section>
-      )}
-      <section className="site-card">
-        <h2>Install the chatbot</h2>
-        <p>Paste this snippet into your homepage before the closing body tag. Add it to your shared layout to show the chatbot on other pages.</p>
-        <CopyValue id="public-widget-key" label="Public widget key" value={site.public_key} />
-        <CopyValue id="site-snippet" label="Website embed code" value={snippet} multiline />
-      </section>
-      <section className="site-card">
-        <h2>Website knowledge</h2>
-        <p role="status">
-          {statusText[site.status]}
-          {site.page_count > 0 && ` · ${site.page_count} ${site.page_count === 1 ? 'page' : 'pages'} indexed`}
-        </p>
-        {site.indexed_at && <p>Last indexed {new Date(site.indexed_at * 1000).toLocaleString()}.</p>}
-        {(site.error || error) && <p className="site-error" role="alert">{error || site.error}</p>}
-        <button className="site-button" type="button" onClick={crawl} disabled={busy || site.status === 'running'}>
-          {site.status === 'running' ? 'Indexing…' : site.page_count ? 'Re-index website' : 'Verify and index website'}
-        </button>
-        {site.pages?.length > 0 && (
-          <details className="site-indexed-pages">
-            <summary>Indexed pages</summary>
-            <ul>
-              {site.pages.map((page) => <li key={page.url}><a href={page.url} target="_blank" rel="noreferrer">{page.title}</a></li>)}
-            </ul>
-          </details>
+    <main className="site-dashboard site-workspace">
+      <aside className="site-workspace-sidebar">
+        <Brand />
+        <nav className="site-dashboard-sections" aria-label="Website settings">
+          {sections.map(({ label, Icon }) => (
+            <button key={label} type="button" aria-pressed={section === label} onClick={() => setSection(label)}>
+              <Icon aria-hidden="true" />
+              {label}
+            </button>
+          ))}
+        </nav>
+        <button type="button" className="site-button-secondary site-lock" onClick={onBack}>Your websites</button>
+      </aside>
+      <div className="site-overview">
+        <header className="site-title">
+          <h1>{site.name}</h1>
+          <a href={site.origin} target="_blank" rel="noreferrer">{site.origin}</a>
+        </header>
+        {section === 'Install' && (
+          <section className="site-card">
+            <h2>Install the chatbot</h2>
+            <p>Paste this snippet into your homepage before the closing body tag. Add it to your shared layout to show the chatbot on other pages.</p>
+            <CopyValue id="public-widget-key" label="Public widget key" value={site.public_key} />
+            <CopyValue id="site-snippet" label="Website embed code" value={snippet} multiline />
+          </section>
         )}
-      </section>
-    </div>
+        {section === 'Widget settings' && <WidgetSettings api={api} siteName={site.name}
+          initialSettings={site.widget} onSave={(widget) => setSite((current) => ({ ...current, widget }))} />}
+        {section === 'Conversations' && <ConversationReview api={api} />}
+        {section === 'Knowledge' && (
+          <>
+            <section className="site-card">
+              <h2>Website knowledge</h2>
+              <p role="status">
+                {statusText[site.status]}
+                {site.page_count > 0 && ` · ${site.page_count} ${site.page_count === 1 ? 'page' : 'pages'} indexed`}
+              </p>
+              {site.indexed_at && <p>Last indexed {new Date(site.indexed_at * 1000).toLocaleString()}.</p>}
+              {(site.error || error) && <p className="site-error" role="alert">{error || site.error}</p>}
+              <button className="site-button" type="button" onClick={crawl} disabled={busy || site.status === 'running'}>
+                {site.status === 'running' ? 'Indexing…' : site.page_count ? 'Re-index website' : 'Verify and index website'}
+              </button>
+              {site.pages?.length > 0 && (
+                <details className="site-indexed-pages">
+                  <summary>Indexed pages</summary>
+                  <ul>
+                    {site.pages.map((page) => <li key={page.url}><a href={page.url} target="_blank" rel="noreferrer">{page.title}</a></li>)}
+                  </ul>
+                </details>
+              )}
+            </section>
+            <FaqManager api={api} />
+          </>
+        )}
+      </div>
+    </main>
   )
 }

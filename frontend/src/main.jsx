@@ -1,24 +1,19 @@
 import { lazy, StrictMode, Suspense } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
-import './support/support.css'
 
-const Crm = lazy(() => import('./App.jsx'))
-const Demo = lazy(() => import('./support/Demo.jsx'))
-const Inbox = lazy(() => import('./support/Inbox.jsx'))
-const Widget = lazy(() => import('./support/Widget.jsx'))
 const Dashboard = lazy(() => import('./sites/Dashboard.jsx'))
 const SiteWidget = lazy(() => import('./sites/SiteWidget.jsx'))
 
-const views = { '/crm': Crm, '/inbox': Inbox, '/widget': Widget, '/site-widget': SiteWidget, '/demo': Demo }
-const View = views[window.location.pathname.replace(/\/$/, '')] ?? Dashboard
+const path = window.location.pathname.replace(/\/$/, '')
+if (path && path !== '/site-widget') window.location.replace('/')
 
-if (View === Widget || View === SiteWidget) document.documentElement.classList.add('support-widget-page')
+if (path === '/site-widget') document.documentElement.classList.add('site-widget-page')
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
     <Suspense fallback={null}>
-      <View />
+      {path === '/site-widget' ? <SiteWidget /> : <Dashboard />}
     </Suspense>
   </StrictMode>,
 )
