@@ -23,11 +23,17 @@ const sections = [
   { id: 'install', label: 'Install', Icon: CodeOutlined },
 ]
 
+const websiteUlidPattern = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/
+
 function readWorkspaceRoute() {
   const params = new URLSearchParams(window.location.search)
+  const siteParam = params.get('site')
+  const siteId = siteParam?.toUpperCase()
+  const invalidSiteLink = siteParam !== null && !websiteUlidPattern.test(siteId)
   return {
-    directory: params.get('view') === 'websites',
-    siteId: params.get('site'),
+    directory: params.get('view') === 'websites' || invalidSiteLink,
+    siteId: invalidSiteLink ? null : siteId,
+    invalidSiteLink,
     section: sections.find(({ id }) => id === params.get('section'))?.id ?? 'overview',
   }
 }
@@ -178,24 +184,28 @@ function Workspace({ account, onSignOut, sessionError }) {
   const [route, setRoute] = useState(readWorkspaceRoute)
   const [conversationId, setConversationId] = useState(null)
   const selectionKey = `website-assistant:last-site:${account.id}`
-  const requestedSite = sites?.find(({ id }) => String(id) === route.siteId)
+  const requestedSite = sites?.find(({ id }) => id === route.siteId)
   const unavailable = Boolean(sites && route.siteId && !requestedSite)
   const activeSite = route.directory ? null : requestedSite
 
   useEffect(() => {
     const controller = new AbortController()
     function syncRoute() {
-      setRoute(readWorkspaceRoute())
+      const current = readWorkspaceRoute()
+      if (current.invalidSiteLink) window.history.replaceState(null, '', workspaceUrl(null))
+      setRoute(current)
       setConversationId(null)
     }
     window.addEventListener('popstate', syncRoute)
     websitesApi.list(controller.signal).then(({ sites: owned }) => {
       if (controller.signal.aborted) return
       const current = readWorkspaceRoute()
-      if (!current.directory && !current.siteId && owned.length) {
+      if (current.invalidSiteLink) {
+        syncRoute()
+      } else if (!current.directory && !current.siteId && owned.length) {
         let lastSiteId
         try { lastSiteId = localStorage.getItem(selectionKey) } catch { /* Browser storage is optional. */ }
-        const lastSite = owned.find(({ id }) => String(id) === lastSiteId) ?? owned[0]
+        const lastSite = owned.find(({ id }) => id === lastSiteId) ?? owned[0]
         window.history.replaceState(null, '', workspaceUrl(lastSite.id, current.section))
         syncRoute()
       }
@@ -211,7 +221,7 @@ function Workspace({ account, onSignOut, sessionError }) {
 
   useEffect(() => {
     if (!activeSite) return
-    try { localStorage.setItem(selectionKey, String(activeSite.id)) } catch { /* Browser storage is optional. */ }
+    try { localStorage.setItem(selectionKey, activeSite.id) } catch { /* Browser storage is optional. */ }
   }, [activeSite, selectionKey])
 
   function navigate(siteId, section = 'overview', thread = null) {
@@ -266,6 +276,7 @@ function Workspace({ account, onSignOut, sessionError }) {
           ? <SitePanel key={activeSite.id} siteId={activeSite.id} section={route.section}
               conversationId={conversationId} onNavigate={(section, thread) => navigate(activeSite.id, section, thread)} />
           : <WebsiteDirectory sites={sites} onOpen={navigate} onCreate={create} unavailable={unavailable}
+              invalidSiteLink={route.invalidSiteLink}
               onDelete={(id) => setSites((current) => current.filter((site) => site.id !== id))}
               onRestore={(restored) => setSites((current) => [...current.filter((site) => site.id !== restored.id), restored])} />)}
       </div>

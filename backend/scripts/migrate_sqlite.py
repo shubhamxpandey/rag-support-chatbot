@@ -12,6 +12,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from app.core.database import open_databases
+from app.core.ulid import new_ulid
 from app.sites.chat_store import ChatStore
 
 
@@ -100,10 +101,10 @@ def migrate(path):
             if connection.execute("SELECT 1 FROM indexed_sites LIMIT 1").fetchone():
                 raise RuntimeError("The destination PostgreSQL website tables must be empty.")
             insert_rows(connection, "indexed_sites", (
-                "id", "name", "origin", "public_key", "legacy_owner_digest", "status", "error",
+                "id", "ulid", "name", "origin", "public_key", "legacy_owner_digest", "status", "error",
                 "page_count", "indexed_at",
             ), [
-                (row["id"], row["name"], row["origin"], row["public_key"], row["owner_digest"],
+                (row["id"], new_ulid(), row["name"], row["origin"], row["public_key"], row["owner_digest"],
                  "error" if row["status"] == "running" else row["status"],
                  "The previous crawl was interrupted. Start another crawl." if row["status"] == "running" else row["error"],
                  row["page_count"], row["indexed_at"])

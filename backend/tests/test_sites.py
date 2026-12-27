@@ -89,7 +89,8 @@ class SiteFlowTests(unittest.TestCase):
         })
         self.assertEqual(result.status_code, 201, result.text)
         site = result.json()
-        return {"site": site, "owner": owner, "admin": f"/sites/admin/{site['id']}"}
+        internal_id = app.state.site_store.public_site(site["public_key"])["id"]
+        return {"site": site, "internal_id": internal_id, "owner": owner, "admin": f"/sites/admin/{site['id']}"}
 
     def test_owner_account_sign_in_and_out(self):
         with TestClient(app) as client:
@@ -108,6 +109,17 @@ class SiteFlowTests(unittest.TestCase):
                 "name": "Other", "url": "https://other.example.com",
             })
             self.assertEqual(response.status_code, 403)
+
+    def test_website_uses_a_ulid_without_exposing_its_internal_id(self):
+        with TestClient(app) as client:
+            info = self.create_site(client, "ulid.example.com")
+            owner, site = info["owner"], info["site"]
+            stranger = self.sign_up(client, "different-owner@example.com")
+            self.assertRegex(site["id"], r"^[0-7][0-9A-HJKMNP-TV-Z]{25}$")
+            self.assertIsInstance(info["internal_id"], int)
+            self.assertEqual(client.get(info["admin"], headers=owner).json()["id"], site["id"])
+            self.assertEqual(client.get(info["admin"], headers=stranger).status_code, 404)
+            self.assertEqual(client.get(f"/sites/admin/{info['internal_id']}", headers=owner).status_code, 422)
 
     def test_admin_roles_settings_and_daily_visit_deduplication(self):
         with TestClient(app) as client:
@@ -279,7 +291,7 @@ class SiteFlowTests(unittest.TestCase):
     def test_legacy_private_thread_stays_private_while_new_chat_is_reviewable(self):
         with TestClient(app) as client:
             info = self.create_site(client, "privacy.example.com")
-            site_id = info["site"]["id"]
+            site_id = info["internal_id"]
             client.post(f"{info['admin']}/faqs", headers=info["owner"],
                         json={"question": "Refund policy?", "answer": "Within 30 days."})
             token = uuid4()
@@ -333,7 +345,7 @@ class SiteFlowTests(unittest.TestCase):
             original = client.post(f"{public}/messages", headers=visitor, json=message)
             self.assertEqual(original.status_code, 200)
             store = app.state.site_store
-            job_id = store.start_crawl(site["id"])
+            job_id = store.start_crawl(info["internal_id"])
             self.assertIsNotNone(job_id)
 
             self.assertEqual(client.delete(admin, headers=stranger).status_code, 404)
@@ -353,8 +365,9 @@ class SiteFlowTests(unittest.TestCase):
             restored = client.post(f"{admin}/restore", headers=owner)
             self.assertEqual(restored.status_code, 200, restored.text)
             self.assertEqual(restored.json()["public_key"], site["public_key"])
+            self.assertEqual(restored.json()["id"], site["id"])
             self.assertEqual(restored.json()["status"], "idle")
-            store.fail_crawl(site["id"], job_id, "An obsolete crawl ended.")
+            store.fail_crawl(info["internal_id"], job_id, "An obsolete crawl ended.")
             self.assertEqual(client.get(admin, headers=owner).json()["status"], "idle")
             self.assertEqual(client.get(f"{public}/conversation", headers=visitor).json()["turns"], [original.json()])
             self.assertEqual(client.post(f"{public}/messages", headers=visitor, json={
@@ -419,12 +432,14 @@ class SiteFlowTests(unittest.TestCase):
             embed = {**self.auth(visitor), "X-Embed-Origin": "https://pilot.example.com"}
             self.assertEqual(client.get(f"{public}/conversation", headers=embed).json()["turns"][0]["id"], 8)
             owner = self.sign_up(client, "pilot-owner@example.com")
-            self.assertEqual(client.get("/sites/admin/7", headers=owner).status_code, 404)
+            self.assertEqual(client.get("/sites/admin/7", headers=owner).status_code, 422)
             claimed = client.post("/sites/admin/claim", headers=owner, json={"key": old_key})
             self.assertEqual(claimed.json()["public_key"], "site_pilot")
             self.assertEqual(client.post("/sites/admin/claim", headers=owner, json={"key": old_key}).status_code, 404)
-            self.assertEqual(client.get("/sites/admin/7/conversations/3", headers=owner).json()["turns"][0]["reply"], "Within 30 days.")
-            self.assertGreater(self.create_site(client, "new.example.com", owner)["site"]["id"], 7)
+            site_ulid = claimed.json()["id"]
+            conversation = client.get(f"/sites/admin/{site_ulid}/conversations/3", headers=owner)
+            self.assertEqual(conversation.json()["turns"][0]["reply"], "Within 30 days.")
+            self.assertGreater(self.create_site(client, "new.example.com", owner)["internal_id"], 7)
 
     def test_standalone_api_does_not_mount_legacy_routes(self):
         with TestClient(app) as client:
@@ -563,7 +578,7 @@ class SiteFlowTests(unittest.TestCase):
     def test_reply_lease_rejects_parallel_turns_and_discards_expired_attempt(self):
         with TestClient(app) as client:
             site = self.create_site(client, "lease.example.com")
-            site_id = site["site"]["id"]
+            site_id = site["internal_id"]
             chats = app.state.chat_store
             visitor = str(uuid4())
             client_id = str(uuid4())

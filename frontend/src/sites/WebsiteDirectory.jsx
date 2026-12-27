@@ -150,7 +150,7 @@ function DeletedWebsites({ onRestore, onBack }) {
   )
 }
 
-export default function WebsiteDirectory({ sites, onOpen, onCreate, unavailable, onDelete, onRestore }) {
+export default function WebsiteDirectory({ sites, onOpen, onCreate, unavailable, invalidSiteLink, onDelete, onRestore }) {
   const [adding, setAdding] = useState(false)
   const [showDeleted, setShowDeleted] = useState(false)
   const [pendingDelete, setPendingDelete] = useState(null)
@@ -180,6 +180,7 @@ export default function WebsiteDirectory({ sites, onOpen, onCreate, unavailable,
       </header>
       {showDeleted ? <DeletedWebsites onRestore={onRestore} onBack={() => { setNotice(''); setShowDeleted(false) }} /> : (
         <>
+          {invalidSiteLink && <p role="status">Choose a website to open its new dashboard link.</p>}
           {unavailable && <p className="site-error" role="alert">This website isn’t available to your account.</p>}
           {notice && <p role="status">{notice}</p>}
           {sites.length > 0 && (
