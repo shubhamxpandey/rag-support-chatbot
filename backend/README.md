@@ -13,17 +13,19 @@ PostgreSQL stores accounts, password hashes, sessions, website ownership, and kn
 
 ## Dashboard
 
+Website IDs returned by the dashboard API are 26-character ULIDs. Use this value in `{site_ulid}` paths.
+
 - `GET /sites/admin` lists websites owned by the signed-in account.
 - `POST /sites/admin` registers a website for that account.
 - `POST /sites/admin/validate` checks that the supplied URL has a reachable public HTTPS homepage.
 - `POST /sites/admin/claim` attaches an imported SQLite website to the account. Its previous dashboard key can be used once.
-- `GET /sites/admin/{site_id}` returns the widget snippet, settings, and indexed pages.
-- `POST /sites/admin/{site_id}/crawl` verifies the widget and starts indexing.
-- `PUT /sites/admin/{site_id}/widget` saves branding and suggested questions.
-- `GET/POST /sites/admin/{site_id}/faqs` lists or adds FAQs. Use `PUT/DELETE /sites/admin/{site_id}/faqs/{faq_id}` to update or remove an FAQ.
-- `POST /sites/admin/{site_id}/preview` runs a test question using the site's knowledge.
-- `GET /sites/admin/{site_id}/visitors` lists recent anonymous sessions and links to their chats.
-- `GET /sites/admin/{site_id}/conversations` and `GET /sites/admin/{site_id}/conversations/{conversation_id}` review AI chats.
+- `GET /sites/admin/{site_ulid}` returns the widget snippet, settings, and indexed pages.
+- `POST /sites/admin/{site_ulid}/crawl` verifies the widget and starts indexing.
+- `PUT /sites/admin/{site_ulid}/widget` saves branding and suggested questions.
+- `GET/POST /sites/admin/{site_ulid}/faqs` lists or adds FAQs. Use `PUT/DELETE /sites/admin/{site_ulid}/faqs/{faq_id}` to update or remove an FAQ.
+- `POST /sites/admin/{site_ulid}/preview` runs a test question using the site's knowledge.
+- `GET /sites/admin/{site_ulid}/visitors` lists recent anonymous sessions and links to their chats.
+- `GET /sites/admin/{site_ulid}/conversations` and `GET /sites/admin/{site_ulid}/conversations/{conversation_id}` review AI chats.
 
 ## Widget
 
@@ -55,7 +57,7 @@ Use `venv/bin/python -m scripts.set_account_role <account-email> super_admin` to
 - `GET /admin/access` returns the signed-in administrator's effective permissions.
 - `GET/PUT /admin/permissions` lets a Super Admin view and update the Admin role's permissions.
 - `GET /admin/credentials` shows provider key status. Use `PUT/DELETE /admin/credentials/{provider}` to manage encrypted credentials.
-- `GET/POST /sites/admin/{site_id}/documents` lists or indexes the website’s PDFs for its owner. Uploads use multipart form data with the field `file`.
-- `DELETE /sites/admin/{site_id}/documents/{document_id}` removes a website PDF and its indexed passages.
+- `GET/POST /sites/admin/{site_ulid}/documents` lists or indexes the website’s PDFs for its owner. Uploads use multipart form data with the field `file`.
+- `DELETE /sites/admin/{site_ulid}/documents/{document_id}` removes a website PDF and its indexed passages.
 
 PDF retrieval uses pgvector cosine distance over passages with the active embedding profile. The query scopes pages, FAQs, and owner PDFs by website before ranking. Legacy visitor PDFs and their private conversations are preserved separately. Existing website and FAQ embeddings are migrated from JSON to the pgvector type at startup.

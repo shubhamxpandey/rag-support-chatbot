@@ -5,6 +5,9 @@ from time import time
 
 from psycopg.types.json import Jsonb
 
+from app.core.ulid import new_ulid
+
+
 class SiteStore:
     def __init__(self, database):
         self.database = database
@@ -23,14 +26,15 @@ class SiteStore:
             if not self._has_website_capacity(connection, owner_id):
                 return None
             return connection.execute("""
-                INSERT INTO indexed_sites (owner_id, name, origin, public_key)
-                VALUES (%s, %s, %s, %s) RETURNING *
-            """, (owner_id, name, origin, public_key)).fetchone()
+                INSERT INTO indexed_sites (owner_id, name, origin, public_key, ulid)
+                VALUES (%s, %s, %s, %s, %s) RETURNING *
+            """, (owner_id, name, origin, public_key, new_ulid())).fetchone()
 
-    def owner_site(self, owner_id, site_id):
+    def owner_site(self, owner_id, site_ulid):
         with self.database.connection() as connection:
             return connection.execute(
-                "SELECT * FROM indexed_sites WHERE owner_id = %s AND id = %s AND deleted_at IS NULL", (owner_id, site_id)
+                "SELECT * FROM indexed_sites WHERE owner_id = %s AND ulid = %s AND deleted_at IS NULL",
+                (owner_id, site_ulid)
             ).fetchone()
 
     def list_sites(self, owner_id, *, deleted=False):
@@ -40,22 +44,22 @@ class SiteStore:
                 AND (deleted_at IS NOT NULL) = %s ORDER BY id""", (owner_id, deleted)
             ).fetchall()
 
-    def soft_delete(self, owner_id, site_id):
+    def soft_delete(self, owner_id, site_ulid):
         with self.database.connection() as connection:
             site = connection.execute("""
                 UPDATE indexed_sites SET deleted_at = COALESCE(deleted_at, now()),
                     status = CASE WHEN status <> 'running' THEN status WHEN page_count > 0 THEN 'ready' ELSE 'idle' END,
                     job_id = NULL, started_at = 0
-                WHERE owner_id = %s AND id = %s RETURNING id
-            """, (owner_id, site_id)).fetchone()
+                WHERE owner_id = %s AND ulid = %s RETURNING id
+            """, (owner_id, site_ulid)).fetchone()
             return site is not None
 
-    def restore(self, owner_id, site_id):
+    def restore(self, owner_id, site_ulid):
         with self.database.connection() as connection:
             connection.execute("SELECT id FROM accounts WHERE id = %s FOR UPDATE", (owner_id,))
             site = connection.execute("""
-                SELECT * FROM indexed_sites WHERE owner_id = %s AND id = %s FOR UPDATE
-            """, (owner_id, site_id)).fetchone()
+                SELECT * FROM indexed_sites WHERE owner_id = %s AND ulid = %s FOR UPDATE
+            """, (owner_id, site_ulid)).fetchone()
             if not site:
                 return "missing", None
             if site["deleted_at"] is None:
@@ -64,7 +68,7 @@ class SiteStore:
                 return "limited", None
             restored = connection.execute("""
                 UPDATE indexed_sites SET deleted_at = NULL WHERE id = %s RETURNING *
-            """, (site_id,)).fetchone()
+            """, (site["id"],)).fetchone()
             return "restored", restored
 
     def claim_legacy_site(self, owner_id, key):

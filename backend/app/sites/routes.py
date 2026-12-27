@@ -12,6 +12,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, StringConstraints, UUID4, field_validator
 
 from app.accounts.routes import Account
+from app.core.ulid import ULID_PATTERN
 from app.sites.answers import answer_question, greeting_reply
 from app.sites.chat_store import ChatStore
 from app.sites.crawler import CrawlError, WebsiteFetcher, crawl_site, site_origin
@@ -93,7 +94,7 @@ def site_store(request: Request):
 
 
 Store = Annotated[SiteStore, Depends(site_store)]
-SiteID = Annotated[int, ApiPath(gt=0, le=2**63 - 1)]
+SiteULID = Annotated[str, ApiPath(min_length=26, max_length=26, pattern=ULID_PATTERN)]
 
 
 def widget_script():
@@ -106,14 +107,14 @@ def site_summary(site):
     if status == "running" and time() - site["started_at"] >= 480:
         status, error = "error", "Indexing was interrupted. Start another crawl."
     return {
-        "id": site["id"], "name": site["name"], "origin": site["origin"], "public_key": site["public_key"],
+        "id": site["ulid"], "name": site["name"], "origin": site["origin"], "public_key": site["public_key"],
         "script_url": widget_script(), "status": status, "error": error,
         "page_count": site["page_count"], "indexed_at": site["indexed_at"],
     }
 
 
-def owner_site(site_id: SiteID, store: Store, account: Account):
-    site = store.owner_site(account["id"], site_id)
+def owner_site(site_ulid: SiteULID, store: Store, account: Account):
+    site = store.owner_site(account["id"], site_ulid)
     if site is None:
         raise HTTPException(404, "Website not found.")
     return site
@@ -127,7 +128,7 @@ def list_sites(store: Store, account: Account, deleted: bool = False):
     sites = store.list_sites(account["id"], deleted=deleted)
     if deleted:
         return {"sites": [
-            {"id": site["id"], "name": site["name"], "origin": site["origin"], "deleted_at": site["deleted_at"]}
+            {"id": site["ulid"], "name": site["name"], "origin": site["origin"], "deleted_at": site["deleted_at"]}
             for site in sites
         ]}
     return {"sites": [site_summary(site) for site in sites]}
@@ -167,7 +168,7 @@ def claim_legacy_site(body: LegacySiteClaim, store: Store, account: Account):
     return site_summary(site)
 
 
-@router.get("/admin/{site_id}")
+@router.get("/admin/{site_ulid}")
 def get_site(site: Owner, store: Store):
     return {
         **site_summary(site), "pages": store.indexed_pages(site["id"]),
@@ -175,15 +176,15 @@ def get_site(site: Owner, store: Store):
     }
 
 
-@router.delete("/admin/{site_id}", status_code=204)
-def delete_site(site_id: SiteID, store: Store, account: Account):
-    if not store.soft_delete(account["id"], site_id):
+@router.delete("/admin/{site_ulid}", status_code=204)
+def delete_site(site_ulid: SiteULID, store: Store, account: Account):
+    if not store.soft_delete(account["id"], site_ulid):
         raise HTTPException(404, "Website not found.")
 
 
-@router.post("/admin/{site_id}/restore")
-def restore_site(site_id: SiteID, store: Store, account: Account):
-    status, site = store.restore(account["id"], site_id)
+@router.post("/admin/{site_ulid}/restore")
+def restore_site(site_ulid: SiteULID, store: Store, account: Account):
+    status, site = store.restore(account["id"], site_ulid)
     if status == "missing":
         raise HTTPException(404, "Website not found.")
     if status == "limited":
@@ -191,13 +192,13 @@ def restore_site(site_id: SiteID, store: Store, account: Account):
     return site_summary(site)
 
 
-@router.put("/admin/{site_id}/widget")
+@router.put("/admin/{site_ulid}/widget")
 def save_widget(body: WidgetUpdate, site: Owner, store: Store):
     settings = store.save_widget_settings(site["id"], body.model_dump(exclude_unset=True))
     return WidgetSettings.model_validate(settings)
 
 
-@router.get("/admin/{site_id}/faqs")
+@router.get("/admin/{site_ulid}/faqs")
 def list_faqs(site: Owner, store: Store):
     return {"faqs": store.faqs(site["id"])}
 
@@ -218,35 +219,35 @@ async def save_faq(body: Faq, site, store, assist, faq_id=None):
     return faq
 
 
-@router.post("/admin/{site_id}/faqs", status_code=201)
+@router.post("/admin/{site_ulid}/faqs", status_code=201)
 async def create_faq(body: Faq, site: Owner, store: Store, assist: Assist):
     return await save_faq(body, site, store, assist)
 
 
-@router.put("/admin/{site_id}/faqs/{faq_id}")
+@router.put("/admin/{site_ulid}/faqs/{faq_id}")
 async def update_faq(faq_id: ConversationID, body: Faq, site: Owner, store: Store, assist: Assist):
     return await save_faq(body, site, store, assist, faq_id)
 
 
-@router.delete("/admin/{site_id}/faqs/{faq_id}")
+@router.delete("/admin/{site_ulid}/faqs/{faq_id}")
 def delete_faq(faq_id: ConversationID, site: Owner, store: Store):
     if not store.delete_faq(site["id"], faq_id):
         raise HTTPException(404, "FAQ not found.")
     return {"deleted": True}
 
 
-@router.get("/admin/{site_id}/visitors")
+@router.get("/admin/{site_ulid}/visitors")
 def admin_visitors(site: Owner, chats: Chats, offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0):
     return chats.site_visitors(site["id"], offset)
 
 
-@router.get("/admin/{site_id}/conversations")
+@router.get("/admin/{site_ulid}/conversations")
 def admin_conversations(site: Owner, chats: Chats, unanswered: bool = False,
                         offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0):
     return chats.conversations(site["id"], unanswered, offset)
 
 
-@router.get("/admin/{site_id}/conversations/{conversation_id}")
+@router.get("/admin/{site_ulid}/conversations/{conversation_id}")
 def admin_conversation(conversation_id: ConversationID, site: Owner, chats: Chats, before: Before = None):
     thread = chats.thread(site["id"], conversation_id=conversation_id, before=before)
     if thread is None:
@@ -277,7 +278,7 @@ async def index_website(store, site, job_id, assist, script_url):
         await run_in_threadpool(store.fail_crawl, site_id, job_id, "Indexing failed. Try again.")
 
 
-@router.post("/admin/{site_id}/crawl", status_code=202)
+@router.post("/admin/{site_ulid}/crawl", status_code=202)
 def start_crawl(tasks: BackgroundTasks, site: Owner, store: Store, assist: Assist):
     job_id = store.start_crawl(site["id"])
     if not job_id:
@@ -314,12 +315,12 @@ def visitor_conversation(site: Installed, visitor: Visitor, chats: Chats, before
     return chats.thread(site["id"], visitor_digest=digest, before=before) or {"turns": [], "has_more": False}
 
 
-@router.get("/admin/{site_id}/documents")
+@router.get("/admin/{site_ulid}/documents")
 def site_documents(site: Owner, documents: Documents):
     return {"documents": documents.list(site["id"], embedding_settings().profile)}
 
 
-@router.post("/admin/{site_id}/documents", status_code=201)
+@router.post("/admin/{site_ulid}/documents", status_code=201)
 async def upload_document(file: UploadFile, site: Owner, documents: Documents, assist: Assist):
     if file.size is not None and file.size > MAX_FILE_BYTES:
         raise HTTPException(413, "Upload a PDF up to 8 MB.")
@@ -354,7 +355,7 @@ async def upload_document(file: UploadFile, site: Owner, documents: Documents, a
             await run_in_threadpool(documents.remove, site["id"], document_id)
 
 
-@router.delete("/admin/{site_id}/documents/{document_id}", status_code=204)
+@router.delete("/admin/{site_ulid}/documents/{document_id}", status_code=204)
 def remove_document(document_id: ConversationID, site: Owner, documents: Documents):
     if not documents.remove(site["id"], document_id):
         raise HTTPException(404, "PDF not found.")
@@ -411,7 +412,7 @@ async def single_answer(body, site_id, store, assist):
         raise HTTPException(502, "The chatbot is temporarily unavailable. Try again.") from None
 
 
-@router.post("/admin/{site_id}/preview")
+@router.post("/admin/{site_ulid}/preview")
 async def preview(body: Question, site: Owner, store: Store, assist: Assist):
     return await single_answer(body, site["id"], store, assist)
 

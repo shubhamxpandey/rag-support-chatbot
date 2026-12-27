@@ -59,10 +59,12 @@ Use the trash icon on a website card to soft-delete it. The website disappears f
 In pgAdmin’s Query Tool for `website_assistant`, this read-only query shows both active and soft-deleted websites.
 
 ```sql
-SELECT id, name, origin, page_count, deleted_at
+SELECT id, ulid, name, origin, page_count, deleted_at
 FROM indexed_sites
 ORDER BY id;
 ```
+
+Dashboard URLs use the `ulid` column. Look up that value in PostgreSQL to find the internal numeric `id` used by MongoDB.
 
 In MongoDB Compass, open `website_assistant.conversations` and filter by the PostgreSQL website ID, for example `{ "site_id": 6 }`. To inspect saved messages, open `turns` and filter by the conversation’s numeric `_id` in the `conversation_id` field.
 
