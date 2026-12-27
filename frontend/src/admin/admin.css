@@ -54,21 +54,9 @@
 @media (max-width: 480px) {
   .admin-access-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 }
-.admin-workspace { background: #f5f7fb; }
-.admin-workspace .admin-rail { background: #132342; border: 0; color: #e5edf9; }
-.admin-workspace .admin-rail .site-brand { color: #fff; }
-.admin-workspace .admin-rail .site-brand-icon { color: #192743; background: #f1c991; }
-.admin-workspace .admin-rail .site-dashboard-sections button { color: #e5edf9; }
-.admin-workspace .admin-rail .site-dashboard-sections button:hover,
-.admin-workspace .admin-rail .site-dashboard-sections button[aria-pressed="true"] { color: #fff; background: #273d63; }
-.admin-workspace .admin-rail .site-dashboard-link { color: #edf3ff; background: #1d3154; border-color: #3c5071; }
 .admin-page-header { display: flex; align-items: center; gap: 12px; }
 .admin-page-header > span { display: grid; place-items: center; width: 44px; height: 44px; flex: 0 0 44px; border-radius: 13px; background: #e4ebff; color: #334b91; font-size: 1.18rem; }
 .admin-page-header h1 { margin: 0; font-size: clamp(1.65rem, 3.4vw, 2.3rem); letter-spacing: -.04em; }
-.admin-workspace .site-card { box-shadow: 0 6px 26px #18284a0c; }
-.admin-metrics .site-card { border-top: 3px solid #8da8ef; }
-.admin-metrics .site-card:nth-child(3n + 2) { border-top-color: #bc9ce8; }
-.admin-metrics .site-card:nth-child(3n) { border-top-color: #89cbb4; }
 .admin-key-card { display: flex; flex-direction: column; gap: 9px; }
 .admin-key-card h2, .admin-key-card p { margin: 0; }
 .admin-key-card input { width: 100%; padding: 9px; border: 1px solid #cbd5e1; border-radius: 7px; background: #f8fafc; }

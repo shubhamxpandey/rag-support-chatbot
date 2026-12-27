@@ -1,6 +1,7 @@
 import { lazy, StrictMode, Suspense } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
+import './aria-glass.css'
 
 const Dashboard = lazy(() => import('./sites/Dashboard.jsx'))
 const SiteWidget = lazy(() => import('./sites/SiteWidget.jsx'))

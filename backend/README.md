@@ -1,4 +1,4 @@
-# AskDex API
+# ARIA API
 
 FastAPI serves the standalone website chatbot. See the [project setup](../README.md) for installation and configuration.
 

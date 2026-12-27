@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { BarChartOutlined, KeyOutlined, SettingOutlined, TeamOutlined } from '@ant-design/icons'
+import { BarChartOutlined, CheckCircleOutlined, FileTextOutlined, GlobalOutlined, KeyOutlined, MessageOutlined, QuestionCircleOutlined, SettingOutlined, TeamOutlined } from '@ant-design/icons'
+import AriaBrand from '../AriaBrand'
 import { adminApi } from '../sites/api'
 import AccessPanel from './AccessPanel'
 import CredentialsPanel from './CredentialsPanel'
@@ -64,11 +65,14 @@ function StatsPanel() {
       {stats && (
         <dl className="admin-metrics">
           {[
-            ['Total websites', stats.websites], ['Indexed websites', stats.indexed_websites],
-            ['Accounts', stats.accounts], ['Conversations', stats.conversations],
-            ['AI answers', stats.answered], ['Unanswered', stats.unanswered],
-          ].map(([label, value]) => (
-            <div key={label} className="site-card"><dt>{label}</dt><dd>{formatNumber.format(value)}</dd></div>
+            ['Total websites', stats.websites, GlobalOutlined], ['Indexed websites', stats.indexed_websites, FileTextOutlined],
+            ['Accounts', stats.accounts, TeamOutlined], ['Conversations', stats.conversations, MessageOutlined],
+            ['AI answers', stats.answered, CheckCircleOutlined], ['Unanswered', stats.unanswered, QuestionCircleOutlined],
+          ].map(([label, value, Icon]) => (
+            <div key={label} className="site-card">
+              <dt><span className="aria-metric-icon" aria-hidden="true"><Icon /></span>{label}</dt>
+              <dd>{formatNumber.format(value)}</dd>
+            </div>
           ))}
         </dl>
       )}
@@ -218,7 +222,7 @@ export default function AdminDashboard() {
 
   if (!access) {
     return (
-      <main className="site-dashboard site-onboarding">
+      <main className="site-dashboard site-onboarding aria-glass aria-auth">
         <section className="site-card site-website-list admin-access">
           <h1>Admin dashboard</h1>
           <p role={error ? 'alert' : 'status'}>{error?.message ?? 'Opening the admin dashboard…'}</p>
@@ -236,12 +240,9 @@ export default function AdminDashboard() {
   const Icon = section?.icon ?? SettingOutlined
 
   return (
-    <main className="site-dashboard site-workspace admin-workspace">
+    <main className="site-dashboard site-workspace admin-workspace aria-glass aria-workspace">
       <aside className="site-workspace-sidebar admin-rail">
-        <a className="site-brand" href="/admin">
-          <span className="site-brand-icon" aria-hidden="true"><SettingOutlined /></span>
-          AskDex
-        </a>
+        <AriaBrand href="/admin" />
         <nav className="site-dashboard-sections" aria-label="Admin sections">
           {available.map(({ id, label, icon: NavigationIcon }) => (
             <button key={id} type="button" aria-pressed={section?.id === id} onClick={() => setSelected(id)}>
