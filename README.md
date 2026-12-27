@@ -1,4 +1,4 @@
-# AskDex
+# ARIA
 
 A standalone AI chatbot for websites. It answers visitor questions using the site’s indexed pages, FAQs, and owner-uploaded PDFs.
 

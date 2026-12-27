@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ArrowRightOutlined, CodeOutlined, DashboardOutlined, FileTextOutlined, GlobalOutlined, LogoutOutlined, MessageOutlined, RobotOutlined, SafetyCertificateOutlined, SettingOutlined, TeamOutlined } from '@ant-design/icons'
+import { ArrowRightOutlined, CodeOutlined, DashboardOutlined, FileTextOutlined, GlobalOutlined, LogoutOutlined, MessageOutlined, SafetyCertificateOutlined, SettingOutlined, TeamOutlined } from '@ant-design/icons'
+import AriaBrand from '../AriaBrand'
 import { usePolling } from '../support/usePolling'
 import { accountApi, websiteApi, websitesApi } from './api'
 import ChatExample from './ChatExample'
@@ -42,15 +43,6 @@ function workspaceUrl(siteId, section) {
   return `/?${params}`
 }
 
-function Brand() {
-  return (
-    <a className="site-brand" href="/">
-      <span className="site-brand-icon" aria-hidden="true"><RobotOutlined /></span>
-      AskDex
-    </a>
-  )
-}
-
 export default function Dashboard() {
   const [account, setAccount] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -84,9 +76,9 @@ export default function Dashboard() {
   if (account) return <Workspace key={account.id} account={account} onSignOut={signOut} sessionError={sessionError} />
 
   return (
-    <main className="site-dashboard site-onboarding">
+    <main className="site-dashboard site-onboarding aria-glass aria-auth">
       <header className="site-dashboard-header">
-        <Brand />
+        <AriaBrand />
         <button type="button" className="site-button-secondary" onClick={() => setSigningIn(!signingIn)}>
           {signingIn ? 'Create an account' : 'Sign in'}
         </button>
@@ -94,10 +86,10 @@ export default function Dashboard() {
       <div className="site-onboarding-layout">
         <section className="site-onboarding-intro">
           <h1>An AI chatbot for your website</h1>
-          <p>Answer visitor questions using your pages and FAQs. Add a chat widget to your site with one snippet.</p>
+          <p>Give visitors instant answers from your website, FAQs and documents.</p>
           <ChatExample />
         </section>
-        {loading ? <div className="site-access" role="status">Opening AskDex…</div> : (
+        {loading ? <div className="site-access" role="status">Opening ARIA…</div> : (
           <AccountForm key={String(signingIn)} signingIn={signingIn} onAccess={setAccount} sessionError={sessionError} />
         )}
       </div>
@@ -237,9 +229,9 @@ function Workspace({ account, onSignOut, sessionError }) {
   const canAdminister = ['admin', 'super_admin'].includes(account.role)
 
   return (
-    <main className="site-dashboard site-workspace user-workspace">
+    <main className="site-dashboard site-workspace user-workspace aria-glass aria-workspace">
       <aside className="site-workspace-sidebar workspace-sidebar">
-        <Brand />
+        <AriaBrand />
         {sites?.length > 0 && (
           <label className="workspace-switcher">
             <span>Active website</span>
@@ -352,7 +344,9 @@ function SitePanel({ siteId, section, conversationId, onNavigate }) {
       <header className="workspace-page-header">
         <div>
           <h1>{site.name}</h1>
-          <a href={site.origin} target="_blank" rel="noreferrer">{site.origin}</a>
+          <a className="workspace-domain-link" href={site.origin} target="_blank" rel="noreferrer">
+            <GlobalOutlined aria-hidden="true" /> {new URL(site.origin).hostname}
+          </a>
         </div>
         <IndexingStatus status={site.status} />
       </header>
@@ -418,22 +412,26 @@ function SiteOverview({ site, onNavigate }) {
   return (
     <>
       <section className="workspace-overview-feature">
-        <CodeOutlined aria-hidden="true" />
-        <div>
+        <div className="workspace-feature-copy">
           <h2>{ready ? 'Manage your website assistant' : 'Set up your website assistant'}</h2>
           <p>{ready
             ? 'Review what visitors ask and keep your answers up to date.'
-            : 'Install the widget, then verify and index your website to give the assistant a source for answers.'}</p>
+            : 'Install the widget and index your website so ARIA can answer from your content.'}</p>
+          <button type="button" className="site-button" onClick={() => onNavigate(ready ? 'conversations' : 'install')}>
+            {ready ? 'Review conversations' : 'Install widget'} <ArrowRightOutlined aria-hidden="true" />
+          </button>
         </div>
-        <button type="button" className="site-button" onClick={() => onNavigate(ready ? 'conversations' : 'install')}>
-          {ready ? 'Review conversations' : 'Install widget'} <ArrowRightOutlined aria-hidden="true" />
-        </button>
+        <div className="workspace-feature-art" aria-hidden="true">
+          <span>{ready ? <MessageOutlined /> : <CodeOutlined />}</span>
+        </div>
       </section>
       <div className="workspace-overview-grid">
         <button type="button" className="workspace-overview-tile" onClick={() => onNavigate('knowledge')}>
           <span className="workspace-tile-icon"><FileTextOutlined aria-hidden="true" /></span>
           <strong>{site.page_count} indexed {site.page_count === 1 ? 'page' : 'pages'}</strong>
-          <span>Website pages, FAQs and PDFs</span>
+          <span>{site.indexed_at
+            ? `Last indexed ${new Date(site.indexed_at * 1000).toLocaleDateString()}`
+            : 'Website pages, FAQs and PDFs'}</span>
         </button>
         <button type="button" className="workspace-overview-tile" onClick={() => onNavigate('visitors')}>
           <span className="workspace-tile-icon"><TeamOutlined aria-hidden="true" /></span>
